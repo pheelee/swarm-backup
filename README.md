@@ -227,9 +227,11 @@ the production Docker socket for this test.
 The scheduled Renovate workflow uses the GitHub App configured by the
 `GHA_IRBE_AUTOMATION_APP_ID` repository variable and
 `GHA_IRBE_AUTOMATION_APP_PRIVATE_KEY` repository secret. Install the app on
-this repository with access to contents and pull requests. Set `GHCR_IO_TOKEN`
-as a repository secret if Renovate needs to inspect private GHCR images. The
-workflow can also be started manually from GitHub Actions.
+this repository with read/write access to contents, issues, pull requests, and
+workflows; see [Renovate's GitHub App permissions](https://docs.renovatebot.com/modules/platform/github/#running-as-a-github-app)
+for the full list. Set `GHCR_IO_TOKEN` as a repository secret if Renovate needs
+to inspect private GHCR images. The workflow can also be started manually from
+GitHub Actions.
 
 The root `Dockerfile` provides `swarm-backup` and `swarm-backup-manager`
 targets. Build and publish both architectures with Buildx:
