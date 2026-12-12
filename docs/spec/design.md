@@ -139,6 +139,9 @@ may use the same format by setting `SB_CONFIG_FILE` to a local copy.
 - `sb_manager_token`: manager API token
 
 The restic child receives secrets via `RESTIC_PASSWORD_FILE` and `AWS_*` environment variables, never via arguments. The Shoutrrr URL is redacted from logs and alerts. Components log in logfmt.
+Before launching restic, reject arguments containing loaded secret values, including
+decoded snapshot label metadata. This fails closed rather than putting secrets
+in process arguments or recoverable snapshot tags.
 
 ## 5. Snapshot scheme (R2)
 
@@ -341,7 +344,14 @@ Scale-to-0 is chosen over a temporary constraint for replicated services. A cons
 - **Integration (`//go:build integration`):** a harness starts 3 `docker:<pinned>-dind` nodes on one bridge network, forms a swarm (1 manager + 2 workers), starts MinIO, and loads the locally built images into each node (`docker save | docker load`). Fixtures: a generator creating files with varied uid/gid/modes, setuid, ACLs, `user.*` xattrs, file caps, hardlinks, sparse files, symlinks (incl. dangling and pointing outside), a FIFO, an empty dir, a non-ASCII name. Manifest = path, type, uid, gid, mode, size, mtime, xattrs, sha256, link target, hardlink group, allocated blocks (sparse).
 - Build the integration-only MinIO image from the checksum-verified official release binary, rather than relying on an unavailable registry image. This image is only for the disposable test cluster.
 - Make the local nested-Swarm harness require an explicitly selected Unix Docker socket and confirmed daemon ID, refuse a host daemon participating in Swarm, and use uniquely labelled disposable containers and an internal network. Nested Docker daemons must listen only on container-local Unix sockets; do not mount a host Docker socket or other host path into them. Never point the harness at production. Dind containers require `--privileged`, so use only a trusted local test daemon and pinned trusted images.
-- The integration-only job image may inject a relabel failure immediately after volume removal or pause a backup after snapshot creation using markers in the disposable node's volume root. Production binaries do not include these injection hooks.
+- The integration-only image may inject a relabel failure immediately after volume removal, pause a backup after snapshot creation, or pause a manager after persisting a quiesce record. These hooks use markers in the disposable node or container and are absent from production binaries.
+- Exercise recovery runbooks in a separate disposable Swarm. For total-loss recovery, stop an S3 service, copy its data outside the nodes, remove the test Swarm and its target and S3 volumes, then rebuild the Swarm and recover S3 and the target from that independent copy.
+- After writing a quiesce record, the manager must confirm the complete service
+  specification still matches the recorded pre-change state before scaling or
+  changing constraints. A concurrent redeploy fails closed and triggers rollback.
+- The SSH endpoint integration test installs a pinned OpenSSH package into the
+  disposable manager using packages fetched by a separate unprivileged helper.
+  Its test SSH server listens only on that node's loopback interface.
 - **Cross-arch:** run CI on amd64 and check that arm64 image variants contain arm64 ELF binaries. Check cross-arch restore manually once per release on a mixed cluster with the same manifest comparer (R21.3).
 - **Failure injection:** kill the agent task during a lease, kill the manager container between label write and scale-down, `docker stack deploy` the consumer during a lease, stop the manager service before a `stop` run.
 

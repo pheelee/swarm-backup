@@ -1,0 +1,184 @@
+version: "3.9"
+
+services:
+  agent:
+    image: ${SB_IMAGE:?set SB_IMAGE to a pinned image}
+    labels:
+      swarm-backup.component: agent
+    command: ["agent"]
+    environment:
+      SB_CONFIG_FILE: /run/configs/swarm-backup.env
+      XDG_CACHE_HOME: /cache
+    configs:
+      - source: runtime_env
+        target: /run/configs/swarm-backup.env
+    secrets:
+      - sb_repo_password
+      - sb_s3_access_key
+      - sb_s3_secret_key
+      - sb_shoutrrr_url
+      - sb_manager_token
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+      - type: bind
+        source: ${SB_HOST_VOLUME_ROOT:?set SB_HOST_VOLUME_ROOT on every node}
+        target: /source/volumes
+        read_only: true
+      - type: bind
+        source: /proc/1/mountinfo
+        target: /run/swarm-backup-host-mountinfo
+        read_only: true
+      - type: volume
+        source: cache
+        target: /cache
+        volume:
+          nocopy: true
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 67108864
+    networks:
+      - control
+      - s3
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_READ_SEARCH
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sb", "health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    deploy:
+      labels:
+        swarm-backup.component: agent
+      mode: global
+      restart_policy:
+        condition: any
+
+  prune:
+    image: ${SB_IMAGE:?set SB_IMAGE to a pinned image}
+    labels:
+      swarm-backup.component: prune
+    command: ["prune"]
+    environment:
+      SB_CONFIG_FILE: /run/configs/swarm-backup.env
+      XDG_CACHE_HOME: /cache
+    configs:
+      - source: runtime_env
+        target: /run/configs/swarm-backup.env
+    secrets:
+      - sb_repo_password
+      - sb_s3_access_key
+      - sb_s3_secret_key
+      - sb_shoutrrr_url
+    volumes:
+      - type: volume
+        source: cache
+        target: /cache
+        volume:
+          nocopy: true
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 67108864
+    networks:
+      - s3
+    read_only: true
+    cap_drop:
+      - ALL
+    deploy:
+      labels:
+        swarm-backup.component: prune
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+
+  manager:
+    image: ${SB_MANAGER_IMAGE:?set SB_MANAGER_IMAGE to a pinned manager image}
+    labels:
+      swarm-backup.component: manager
+    command: ["serve"]
+    user: "65532:${SB_DOCKER_SOCKET_GID:?set SB_DOCKER_SOCKET_GID to the socket group ID}"
+    environment:
+      SB_CONFIG_FILE: /run/configs/swarm-backup.env
+    configs:
+      - source: runtime_env
+        target: /run/configs/swarm-backup.env
+    secrets:
+      - sb_manager_token
+      - sb_shoutrrr_url
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 16777216
+    networks:
+      control:
+        aliases:
+          - sb-manager
+    read_only: true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/sb-manager", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      labels:
+        swarm-backup.component: manager
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: any
+
+configs:
+  runtime_env:
+    external: true
+    name: sb_runtime_env
+
+secrets:
+  sb_repo_password:
+    external: true
+  sb_s3_access_key:
+    external: true
+  sb_s3_secret_key:
+    external: true
+  sb_shoutrrr_url:
+    external: true
+  sb_manager_token:
+    external: true
+
+volumes:
+  cache:
+    driver: local
+    name: sb_cache
+
+networks:
+  control:
+    name: sb-control
+    driver: overlay
+    attachable: false
+    driver_opts:
+      encrypted: "true"
+  s3:
+    name: sb-s3
+    driver: overlay
+    attachable: false
+    driver_opts:
+      encrypted: "true"

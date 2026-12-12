@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install pinned linter
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+      - name: Lint, test, and build
+        run: make lint test build
+      - name: Cross-build arm64 binaries
+        run: GOARCH=arm64 go build ./...
+
+  image-check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: swarm-backup
+          - arch: arm64
+            target: swarm-backup
+          - arch: amd64
+            target: swarm-backup-manager
+          - arch: arm64
+            target: swarm-backup-manager
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build image filesystem
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=out
+      - name: Verify binary architecture
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          IMAGE_TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          if [ "${IMAGE_TARGET}" = "swarm-backup" ]; then
+            binaries="out/usr/local/bin/sb out/usr/local/bin/restic"
+          else
+            binaries="out/usr/local/bin/sb-manager"
+          fi
+          for binary in ${binaries}; do
+            machine="$(readelf -h "${binary}" | sed -n 's/.*Machine: *//p')"
+            case "${TARGET_ARCH}:${machine}" in
+              amd64:"Advanced Micro Devices X86-64"|arm64:AArch64) ;;
+              *) echo "unexpected ELF architecture for ${binary}: ${machine}" >&2; exit 1 ;;
+            esac
+          done
+          if [ "${TARGET_ARCH}" = "amd64" ] && [ "${IMAGE_TARGET}" = "swarm-backup" ]; then
+            out/usr/local/bin/restic version
+            out/usr/local/bin/sb --help
+          fi
+          if [ "${TARGET_ARCH}" = "amd64" ] && [ "${IMAGE_TARGET}" = "swarm-backup-manager" ]; then
+            out/usr/local/bin/sb-manager --help
+          fi
+
+  integration:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build integration job image
+        run: docker build --target swarm-backup-integration --tag swarm-backup:integration .
+      - name: Build integration MinIO image
+        run: docker build --target integration-minio --tag swarm-backup:minio-integration .
+      - name: Build runtime integration image
+        run: docker build --target swarm-backup --tag swarm-backup:integration-runtime .
+      - name: Build manager integration image
+        run: docker build --target swarm-backup-manager --tag swarm-backup:integration-manager .
+      - name: Run DinD integration harness on the ephemeral runner daemon
+        env:
+          SB_TEST_DOCKER_HOST: unix:///var/run/docker.sock
+          SB_TEST_IMAGES: swarm-backup:integration,swarm-backup:integration-runtime,swarm-backup:integration-manager
+          SB_TEST_DIND_CONFIRM: I_CONFIRM_THIS_IS_AN_ISOLATED_TEST_DAEMON
+        run: |
+          set -eu
+          daemon_id="$(docker info --format '{{.ID}}')"
+          test -n "${daemon_id}"
+          for run in 1 2; do
+            echo "Integration harness pass ${run}"
+            SB_TEST_DAEMON_ID="${daemon_id}" make integration
+          done
+
+  publish:
+    if: github.event_name == 'push'
+    needs:
+      - verify
+      - image-check
+      - integration
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha
+      - name: Generate manager image tags
+        id: manager-meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}-manager
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha
+      - name: Publish backup image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: swarm-backup
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Publish manager image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: swarm-backup-manager
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.manager-meta.outputs.tags }}
+          labels: ${{ steps.manager-meta.outputs.labels }}
+
+  release:
+    if: github.ref_type == 'tag'
+    needs:
+      - verify
+      - image-check
+      - integration
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build static sb release binaries
+        run: |
+          set -eu
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath -ldflags="-s -w" -o "dist/sb-${os}-${arch}" ./cmd/sb
+          done
+          sha256sum dist/sb-* > dist/SHA256SUMS
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --verify-tag --generate-notes
+          fi
+          gh release upload "${TAG}" dist/sb-* dist/SHA256SUMS --clobber
