@@ -9,7 +9,7 @@ Status: **DRAFT, awaiting approval**. Requirement references use the form `R<n>.
 | Component | Kind | Placement | Docker socket | Repo creds | Purpose |
 |---|---|---|---|---|---|
 | **agent** | service, `mode: global` | every node | node-local (read-only API use) | shared S3 keys | discover, back up, report |
-| **manager** | service, replicas 1 | `node.role==manager` | swarm manager socket | none | quiesce only (leases) |
+| **manager** | service, replicas 1 | `node.role==manager` | swarm manager socket | alert URL only | quiesce only (leases) |
 | **prune** | service, replicas 1, internal scheduler | any node (default: manager) | **none** | shared S3 keys | forget/prune, check, stale/duplicate detection |
 | **job** | single-replica service with restart disabled, launched per operation | pinned to `--node` | node-local | shared S3 keys | whole-volume restore, `backup now`, list/snapshots |
 | **CLI `sb`** | binary/image run by operator | a manager node | swarm manager socket | none (swarm mode) / operator-supplied (direct mode) | launch jobs, preconditions, show results |
@@ -40,6 +40,10 @@ Networks:
 - `sb-control`: overlay, `encrypted: "true"`, not attachable. Members: agent, manager, jobs. Prune does not join. The manager has the network alias `sb-manager`, so agents and jobs can use `http://sb-manager:8080` regardless of the stack name.
 - Optional external S3 network (`SB_S3_NETWORK`): joined by agent, prune and jobs when S3 runs in the swarm.
 
+The stack marks each service and its containers with `swarm-backup.component`
+(`agent`, `prune`, or `manager`). Agents use their container label to identify
+themselves, and the manager refuses to quiesce any labelled service.
+
 ## 3. Go module, binaries, images
 
 Module `github.com/pheelee/swarm-backup` with:
@@ -51,7 +55,7 @@ Images (both multi-arch):
 - `ghcr.io/pheelee/swarm-backup-manager`: `FROM scratch`, only `sb-manager`, CA bundle, tzdata embedded (`time/tzdata`), `USER 65532`. No restic. **Separate image** because it holds the most privileged credential (the manager socket), so it gets the smallest possible content.
 - `ghcr.io/pheelee/swarm-backup`: the production image used by agent, prune, jobs and CLI is `FROM scratch` + static `sb` + the **official static restic release binary** (pinned version, SHA-256 checked per arch in the Dockerfile) + CA bundle.
   - The agent runs in this scratch image. restic ships static Go binaries and needs only a writable `TMPDIR` (tmpfs) and its cache dir. Health is a subcommand. *Cost:* no shell for debugging. For debugging, operators run `sb` in direct mode, or a `--debug-image` override with an Alpine-based variant (not built by default).
-- Dependencies: Docker Go client (`github.com/docker/docker/client`), a small cron parser (`github.com/robfig/cron/v3`), and `golang.org/x/sys/unix` for Linux filesystem metadata/xattrs. Use the standard library for logging, HTTP and constant-time comparisons.
+- Dependencies: Docker Go client (`github.com/docker/docker/client`) plus Docker CLI endpoint resolution (`github.com/docker/cli/cli/command`) for host/context/TLS/SSH parity, a small cron parser (`github.com/robfig/cron/v3`), and `golang.org/x/sys/unix` for Linux filesystem metadata/xattrs. Use the standard library for logging, HTTP and constant-time comparisons.
 - Build: CI runs on amd64 only. Dockerfiles use `FROM --platform=$BUILDPLATFORM golang:<pinned>` and cross-compile with `GOOS=linux GOARCH=$TARGETARCH CGO_ENABLED=0`. The restic binary for `$TARGETARCH` is downloaded and checksum-verified in the build stage. The final scratch stage only has `COPY` steps, so no QEMU is needed. CI checks the ELF machine type of every binary in each image variant (R19.4).
 
 ## 4. Configuration
@@ -80,8 +84,8 @@ Labels are the only configuration, and they are fixed at creation. `sb relabel <
 Run the CLI on a Swarm manager node with access to its Docker socket, or remotely with `DOCKER_HOST` pointing to a manager. It does not need to run inside the `swarm-backup-manager` service. The `--node` argument selects the node holding the volume, where the jobs run; it need not be a manager.
 
 1. CLI preflight: no consuming service with replicas > 0 (as R8.4; `--force` or `--quiesce` overrides).
-2. Job A on node N (volumes root mounted `:ro`, node socket): check that no local container mounts the volume (R8.5). Back up the current content as a normal `kind=backup` snapshot carrying the **new** labels, so the history starts here for newly opted-in volumes. Confirm the snapshot appears in `restic snapshots`. Then `VolumeRemove` and `VolumeCreate` (driver `local`, same driver options, new labels).
-3. Job B on node N: restore that snapshot into the re-created (empty) volume with full verification (§8.4 steps 4–6).
+2. One node-pinned relabel job checks that no local container mounts the volume (R8.5), backs up its current content as a normal `kind=backup` snapshot carrying the **new** labels, and confirms that snapshot appears in the repository. It then removes and re-creates the local volume (same driver options, new labels), restores the confirmed snapshot, and verifies content and metadata before exiting. The job holds a `restore`-purpose lease for the full operation when `--quiesce` is selected; splitting removal and restore across jobs would leave a window where quiesced services could restart against an empty volume.
+3. The relabel job mounts the configured volumes root read-write only for the lifetime of this operation so it can restore into the newly created volume while retaining the lease. It still validates the Docker mountpoint and filesystem identity before and after the operation. Its node-local Docker interface is the only one with `VolumeRemove` and `VolumeCreate`.
 4. If anything fails after the remove, the CLI prints the snapshot ID and the exact `sb restore … --node N` command to recover.
 
 Downtime = backup + restore time of that volume. Do not add a central targets configuration file.
@@ -109,6 +113,9 @@ For a basic backup, configure the repository address and credentials, initialize
 | `SB_JITTER` | Per-node start offset window; default `60m` |
 | `SB_DEFAULT_RETENTION` | Default retention for volumes without a retention label; default `7/4` |
 | `SB_STALE_AFTER` | Age after which a target is stale; default `36h` |
+| `SB_PRUNE_SCHEDULE` | Prune schedule; default `0 5 * * *` |
+| `SB_SAFETY_KEEP` | Safety-copy retention; default `30d` |
+| `SB_CHECK_READ_DATA_SUBSETS` | Number of runs in the rotating repository check; default `30` |
 
 Targets are processed sequentially; restic uses its own concurrency defaults. Consistency defaults to `crash` and can be overridden per volume with `backup.consistency`.
 
@@ -117,6 +124,12 @@ Targets are processed sequentially; restic uses its own concurrency defaults. Co
 | Variable | Purpose |
 |---|---|
 | `SB_MANAGER_URL` | Manager API URL; default `http://sb-manager:8080` via `sb-control` |
+| `SB_MANAGER_LISTEN_ADDRESS` | Manager bind address; default `:8080` |
+
+The Swarm stack mounts the external `sb_runtime_env` Docker config and sets
+`SB_CONFIG_FILE` to its path. This file contains only allow-listed, non-secret
+`KEY=value` settings; secret values remain in Swarm secrets. Operator commands
+may use the same format by setting `SB_CONFIG_FILE` to a local copy.
 
 **Secrets** are mounted as files under `/run/secrets/`:
 
@@ -141,12 +154,17 @@ restic backup /source/volumes/<name>/_data
   --tag retention=<d>/<w>
   --tag consistency=<crash|stop>
   --tag labels=<base64url(JSON of backup.* labels + exclude list)>
+  --tag rootuid=<numeric uid>
+  --tag rootgid=<numeric gid>
+  --tag rootmode=<uint32 os.FileMode>
+  --tag rootmtime=<UTC RFC3339Nano>
   --one-file-system [--exclude-file <generated>]
   --retry-lock <SB_LOCK_WAIT> --json
 ```
 - `--host swarm` is constant, and the path is identical on every node. restic picks the parent snapshot by host + paths, so history continues across nodes (R2.4).
 - Volume names (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`) are safe in tags (no commas).
 - The `labels` tag lets a restore re-create the volume with the same opt-in settings (R8.2).
+- Root metadata tags preserve the `_data` directory's numeric ownership, Go mode bits, and modification time (R5.2); older snapshots without these tags cannot satisfy root-metadata fidelity and must be refused for restore.
 - `node` is metadata only.
 - An exclude file is passed only when the target has exclude patterns. Translate `/pattern` to `<source>/pattern` and unanchored `pattern` to `<source>/**/pattern`, so matching stays inside the volume without losing recursive restic semantics. Cache directories are not automatically excluded.
 
@@ -169,13 +187,14 @@ Why "active copy": after a service moves from node A to node B, both nodes hold 
 
 Health: `sb health` checks that the scheduler heartbeat file in tmpfs was updated within 2× the tick interval.
 
-For one-shot jobs, a read-only named-volume mount at `/source-check` can prove
-source identity: inspect the worker container to confirm the expected volume name
-and read-only mount, then use `os.SameFile` to compare its root with the stable
-source directory. Retain the initial identity and recheck after backup. A host
-bind alias is valid; a lookalike directory is not. Design and verify an equivalent
-proof for the long-running scheduled agent before release; do not assume that
-dynamic proof mounts are available in a global service.
+Agents and source-reading jobs receive a read-only bind of the node's
+`/proc/1/mountinfo`. Compare the source path and Docker-reported mountpoint by
+their filesystem device and filesystem-relative path, as resolved in the
+worker and node mount namespaces respectively. Recheck the volume and source
+inode after backup. Missing or inconsistent mount information fails closed.
+This permits host bind aliases and separate filesystems without accepting
+lookalike directories; the node's PID 1 and Docker daemon must share a mount
+namespace.
 
 ## 7. Prune service
 
@@ -193,12 +212,13 @@ Internal schedule (default daily 05:00, after the agents' window):
 ## 8. CLI and jobs
 
 ### 8.1 Modes
-- **Swarm mode (default):** run on a manager with the manager socket. Each repository operation uses a single-replica service with restart disabled, the `swarm-backup` image, the secrets, `sb-control` and the optional S3 network, constraint `node.hostname==<node>` (or any node for read-only queries), and label `swarm-backup.component=job` on both the service and container specs. The CLI checks the service specification, refuses multiple tasks, reads the specific task's JSON-lines log and requires exactly one final `result`. It removes the service and maps the exit code. This does not guarantee exactly-once execution during failures; operations with side effects need independent idempotency and locking. Use the Docker Go client for socket access in the scratch image and support Docker contexts and SSH hosts in the operator binary. SSH access requires an environment with an SSH client; the scratch image does not provide one. Initialization must not be run concurrently against the same repository.
-- **Direct mode (`--direct`):** credentials from `SB_*` env and `*_FILE` paths. Runs restic locally. Allowed for read-only commands, `init`, and whole-volume `restore`. A direct-mode `restore` must run on the destination node itself, with access to its Docker socket. This is the bootstrap path when the swarm or its secrets are gone.
+- **Swarm mode (default):** run on a manager with the manager socket. Each repository operation uses a single-replica service with restart disabled, the `swarm-backup` image, the secrets, `sb-control` and the optional S3 network, constraint `node.hostname==<node>` (or any node for read-only queries), and label `swarm-backup.component=job` on both the service and container specs. The CLI follows the specific task's JSON-lines log, forwards only progress/log messages, and requires exactly one final `result`; it removes the service and maps the exit code. This does not guarantee exactly-once execution during failures; operations with side effects need independent idempotency and locking. Use the Docker Go client for socket access in the scratch image and support Docker contexts and SSH hosts in the operator binary. SSH access requires an environment with an SSH client; the scratch image does not provide one. Initialization must not be run concurrently against the same repository.
+- **Direct mode (`--direct`):** credentials from `SB_*` env and `*_FILE` paths. Runs restic locally. Currently allowed for read-only commands and `init`; direct-mode restore is not implemented. This is the bootstrap path when the swarm or its secrets are gone.
 - A successful snapshots job must return a JSON array, including an explicit empty array for an empty repository. Missing or malformed snapshot data and structured events after the final result are protocol failures, not an empty healthy repository.
 - CLI and worker processes handle SIGINT and SIGTERM by cancelling in-flight work. The CLI then attempts ownership-checked service cleanup with an independent timeout; abrupt termination or a lost manager connection can still leave services for manual cleanup.
 - Job monitoring and removal use the immutable ID returned by Swarm. If creation's response is lost, cleanup may resolve the generated name but must verify the ID, name and ownership labels before removing by ID.
-- The repository-job service specification uses a single replica with restarts disabled, a read-only root filesystem, all capabilities dropped, temporary `/tmp` and cache mounts, and the shared secrets. Only the repository and explicitly supported S3/lock settings are forwarded from the operator environment.
+- The repository-job service specification uses a single replica with restarts disabled, DNS round-robin endpoint mode (jobs do not receive inbound traffic), a read-only root filesystem, all capabilities dropped, temporary `/tmp` and cache mounts, and the shared secrets. Backup jobs add only `DAC_READ_SEARCH` to read arbitrary volume owners; restore jobs add only `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `MKNOD`, and `SETFCAP` for faithful writes to the dedicated destination volume. Agents, prune, and jobs use their writable `/cache` mount for restic's cache. Only the repository and explicitly supported S3/lock settings are forwarded from the operator environment.
+- The operator CLI requires `SB_JOB_IMAGE` to name a tagged or digest-pinned image. It resolves the configured `SB_CONTROL_NETWORK` (default `sb-control`), optional `SB_S3_NETWORK`, and the repository/S3 Swarm secrets by exact name before creating the service.
 
 ### 8.2 Commands
 ```
@@ -227,13 +247,13 @@ Swarm may still change a service between the final check and removal.
 ### 8.4 Restore job flow (R8)
 1. CLI preflight on the manager: snapshot selection (R8.12, R8.13). Service references to the destination volume name with replicas > 0 or global mode → refuse unless `--force`/`--quiesce` (R8.4).
 2. Job service spec mounts the destination as `type=volume, source=<dest>, target=/restore, VolumeOptions.Labels=<labels from snapshot>, DriverConfig=local`. Swarm creates the volume on the pinned node if it is missing, with the labels (R8.2). If the volume already exists, its labels are left unchanged (use `sb relabel` to change them). The node socket is mounted for the local checks.
-3. Job: if `--quiesce`, take a lease (purpose `restore`) and renew it. Check that no other local container mounts `<dest>` (R8.5). Check that it is empty (R8.6). If `--safety-copy`, back it up with `kind=safety`.
+3. Job: if `--quiesce`, take a lease (purpose `restore`) and renew it. The manager ignores labelled backup job services during restore-purpose discovery without modifying them; the job's node-local consumer check still rejects other containers. Check that no other local container mounts `<dest>` (R8.5). Check that it is empty (R8.6). If `--safety-copy`, back it up with `kind=safety` from `/restore`. An explicitly selected safety snapshot is restorable from that path; automatic selection uses only `kind=backup`.
 4. `restic restore <id>:/source/volumes/<name>/_data --target /restore --sparse --verify` (+ `--overwrite always --delete` if overwriting).
-5. Apply the root directory metadata (uid/gid/mode/mtime/xattrs of `_data` from the stored snapshot tree) to `/restore` (R5.2). Read `restic cat snapshot <id>` for the root tree ID, then `restic cat blob <tree-id>` for directory nodes. Verify that the pinned restic version exposes all metadata needed for restore verification; do not assume `restic ls --json` contains xattrs or symlink targets.
-6. Verification (R8.3): `--verify` re-reads every restored file and checks it against the snapshot's blob hashes. Then walk `/restore` and compare it with the stored tree nodes (per-entry type, size, uid/gid, mode, mtime, link target, xattrs and hardlinks, plus missing/extra entries). Release the lease.
+5. Apply and read back the root directory UID/GID/mode/mtime from the snapshot's root metadata tags on `/restore` (R5.2). Restore and verify its extended attributes from the `_data` directory entry in the snapshot's parent tree, removing stale attributes on overwrite. The job must refuse snapshots without the root metadata tags or directory entry rather than silently restoring incomplete metadata.
+6. Verification (R8.3): `--verify` re-reads every restored file and checks it against the snapshot's blob hashes. Then walk `/restore` and compare it with the stored tree nodes (per-entry type, regular-file size, uid/gid, mode, mtime, symlink target, plus missing/extra entries). Source sockets are excluded. Release the lease.
 7. Result line → CLI. If older snapshots came from another node → reminder (R13.4).
 
-`--dry-run` stops after step 1 plus a job that only checks the preconditions on the node (no volume creation: the dry-run job does not mount the volume and checks through the socket instead).
+`--dry-run` selects the snapshot, checks manager-visible service references, then runs a pinned preflight job with the volume-root alias mounted read-only and the node-local Docker socket. It reports local volume existence, emptiness and consumers without mounting or creating the destination volume.
 
 ## 9. Docker API access per component (R16)
 
@@ -244,7 +264,7 @@ No socket proxy. Each component mounts its own node's `/var/run/docker.sock`. A 
 Why the node-local problem is solved: the socket is the local daemon's. There is no network hop, so no VIP can route to another node.
 
 ### 9.2 Job / CLI
-Job: `Info`, `VolumeInspect`, `ContainerList`, `ContainerInspect`; additionally `VolumeRemove` and `VolumeCreate` in the relabel job only (separate interface). CLI (manager socket): `ServiceCreate`/`ServiceRemove`/`ServiceLogs`/`ServiceList`/`ServiceInspect`, `TaskList`, `NodeList`, limited to services labelled `swarm-backup.component=job` for create/remove.
+Job: `Info`, `VolumeInspect`, `ContainerList`, `ContainerInspect`; additionally `VolumeRemove` and `VolumeCreate` in the relabel job only (separate interface). Only the relabel job mounts the configured volumes root read-write; backup and restore use read-only source roots. CLI (manager socket): `ServiceCreate`/`ServiceRemove`/`ServiceLogs`/`ServiceList`/`ServiceInspect`, `TaskList`, `NodeList`, limited to services labelled `swarm-backup.component=job` for create/remove.
 
 ### 9.3 Manager
 `Info`, `ServiceList`, `ServiceInspectWithRaw`, `ServiceUpdate` (replicas, `TaskTemplate.Placement.Constraints`, `Spec.Labels` only), `TaskList`, `NodeInspect`. It never touches services labelled `swarm-backup.component=*` (R14.15).
@@ -281,7 +301,7 @@ Scale-to-0 is chosen over a temporary constraint for replicated services. A cons
 ## 11. Security model
 - **Agent:** root (reading arbitrary UIDs), `cap_drop: ALL`, `cap_add: [DAC_READ_SEARCH]`, read-only rootfs, volumes root mounted `:ro`, tmpfs `/tmp`. **Blast radius:** node socket = root on that node. It also holds the repo password and the shared full-access S3 keys, so it can read and delete the whole repo.
 - **Job:** root with `CHOWN, DAC_OVERRIDE, FOWNER, FSETID, SETFCAP, MKNOD` (needed to restore ownership, modes and caps). Node socket. Short-lived.
-- **Manager:** UID 65532, primary GID = docker socket GID (same on all managers, documented assumption), all caps dropped, read-only rootfs. **Blast radius:** manager socket = root on the manager node and full control of the swarm. Mitigated by its tiny surface (4 endpoints, token, encrypted overlay, call allow-list). No restic, no S3 access.
+- **Manager:** UID 65532, primary GID = docker socket GID (same on all managers, documented assumption), all caps dropped, read-only rootfs. **Blast radius:** manager socket = root on the manager node and full control of the swarm. Mitigated by its tiny surface (health plus three authenticated endpoints, token, encrypted overlay, call allow-list). It holds only the manager token and alert URL; no restic or S3 credentials.
 - **Prune:** no socket, no `sb-control`. Holds the shared S3 keys.
 - **CLI:** whoever runs it already has the manager socket.
 - **S3 credentials:** one full-access key set shared by all components. Recommend bucket versioning and an offsite copy, because a compromised node can delete the repo.
@@ -319,7 +339,9 @@ Scale-to-0 is chosen over a temporary constraint for replicated services. A cons
 ## 14. Test strategy
 - **Unit (amd64 CI):** label parsing, tag scheme, jitter, active-copy filter, retention selection, stale/duplicate detection, error classification, redaction, API allow-list checks, lease state machine (fake clock, fake docker), idempotency, refcounting.
 - **Integration (`//go:build integration`):** a harness starts 3 `docker:<pinned>-dind` nodes on one bridge network, forms a swarm (1 manager + 2 workers), starts MinIO, and loads the locally built images into each node (`docker save | docker load`). Fixtures: a generator creating files with varied uid/gid/modes, setuid, ACLs, `user.*` xattrs, file caps, hardlinks, sparse files, symlinks (incl. dangling and pointing outside), a FIFO, an empty dir, a non-ASCII name. Manifest = path, type, uid, gid, mode, size, mtime, xattrs, sha256, link target, hardlink group, allocated blocks (sparse).
+- Build the integration-only MinIO image from the checksum-verified official release binary, rather than relying on an unavailable registry image. This image is only for the disposable test cluster.
 - Make the local nested-Swarm harness require an explicitly selected Unix Docker socket and confirmed daemon ID, refuse a host daemon participating in Swarm, and use uniquely labelled disposable containers and an internal network. Nested Docker daemons must listen only on container-local Unix sockets; do not mount a host Docker socket or other host path into them. Never point the harness at production. Dind containers require `--privileged`, so use only a trusted local test daemon and pinned trusted images.
+- The integration-only job image may inject a relabel failure immediately after volume removal or pause a backup after snapshot creation using markers in the disposable node's volume root. Production binaries do not include these injection hooks.
 - **Cross-arch:** run CI on amd64 and check that arm64 image variants contain arm64 ELF binaries. Check cross-arch restore manually once per release on a mixed cluster with the same manifest comparer (R21.3).
 - **Failure injection:** kill the agent task during a lease, kill the manager container between label write and scale-down, `docker stack deploy` the consumer during a lease, stop the manager service before a `stop` run.
 
