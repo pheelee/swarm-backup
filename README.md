@@ -224,6 +224,13 @@ into DinD nodes. Set `SB_TEST_IMAGES` to a comma-separated list of locally
 available image names to load those images into each nested daemon. Never use
 the production Docker socket for this test.
 
+The scheduled Renovate workflow uses the GitHub App configured by the
+`GHA_IRBE_AUTOMATION_APP_ID` repository variable and
+`GHA_IRBE_AUTOMATION_APP_PRIVATE_KEY` repository secret. Install the app on
+this repository with access to contents and pull requests. Set `GHCR_IO_TOKEN`
+as a repository secret if Renovate needs to inspect private GHCR images. The
+workflow can also be started manually from GitHub Actions.
+
 The root `Dockerfile` provides `swarm-backup` and `swarm-backup-manager`
 targets. Build and publish both architectures with Buildx:
 
