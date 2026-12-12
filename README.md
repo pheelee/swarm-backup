@@ -215,7 +215,8 @@ To run the integration harness, first select a disposable, rootful Docker
 daemon that is not participating in a Swarm. Set `SB_TEST_DOCKER_HOST` to its
 Unix socket, `SB_TEST_DAEMON_ID` to the exact ID returned by that socket, and
 `SB_TEST_DIND_CONFIRM=I_CONFIRM_THIS_IS_AN_ISOLATED_TEST_DAEMON`; then run
-`make integration`. The harness refuses mismatched IDs, active Swarm daemons,
+`make integration` before release. GitHub Actions does not run this suite or
+gate publication on it. The harness refuses mismatched IDs, active Swarm daemons,
 rootless daemons, and non-Unix endpoints. It creates a uniquely labelled
 internal network, three privileged DinD nodes and MinIO, then removes only
 resources bearing its own run labels. It does not mount host sockets or paths

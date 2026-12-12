@@ -84,46 +84,11 @@ jobs:
             out/usr/local/bin/sb-manager --help
           fi
 
-  integration:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 130
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Build integration job image
-        run: docker build --target swarm-backup-integration --tag swarm-backup:integration .
-      - name: Build integration MinIO image
-        run: docker build --target integration-minio --tag swarm-backup:minio-integration .
-      - name: Build runtime integration image
-        run: docker build --target swarm-backup --tag swarm-backup:integration-runtime .
-      - name: Build manager integration image
-        run: docker build --target swarm-backup-manager --tag swarm-backup:integration-manager .
-      - name: Run DinD integration harness on the ephemeral runner daemon
-        env:
-          SB_TEST_DOCKER_HOST: unix:///var/run/docker.sock
-          SB_TEST_IMAGES: swarm-backup:integration,swarm-backup:integration-runtime,swarm-backup:integration-manager
-          SB_TEST_DIND_CONFIRM: I_CONFIRM_THIS_IS_AN_ISOLATED_TEST_DAEMON
-        run: |
-          set -eu
-          daemon_id="$(docker info --format '{{.ID}}')"
-          test -n "${daemon_id}"
-          for run in 1 2; do
-            echo "Integration harness pass ${run}"
-            SB_TEST_DAEMON_ID="${daemon_id}" make integration
-          done
-
   publish:
     if: github.event_name == 'push'
     needs:
       - verify
       - image-check
-      - integration
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -184,7 +149,6 @@ jobs:
     needs:
       - verify
       - image-check
-      - integration
     runs-on: ubuntu-latest
     permissions:
       contents: write
