@@ -136,6 +136,10 @@ volume, use `sb relabel` as described below.
 
 ## Use the CLI
 
+Run `sb --help` for all commands, or `sb help restore` and
+`sb backup now --help` for command options. `sb --direct --help` describes
+direct repository mode.
+
 Run operator commands from a Swarm manager with Docker access. Set
 `SB_CONFIG_FILE` to a local copy of the non-secret runtime config, and set
 `SB_JOB_IMAGE` to the same pinned backup image used by the deployment.
