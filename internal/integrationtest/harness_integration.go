@@ -23,8 +23,8 @@ type Harness struct {
 	network        string
 	manager        string
 	workers        []string
-	minio          string
-	minioEndpoint  string
+	rustfs         string
+	s3Endpoint     string
 	createdNetwork bool
 	closed         bool
 }
@@ -46,7 +46,7 @@ func NewHarness(ctx context.Context) (_ *Harness, returnErr error) {
 		network:    runID + "-net",
 		manager:    runID + "-manager",
 		workers:    []string{runID + "-worker-1", runID + "-worker-2"},
-		minio:      runID + "-minio",
+		rustfs:     runID + "-rustfs",
 	}
 	defer func() {
 		if returnErr != nil {
@@ -110,7 +110,7 @@ func NewHarness(ctx context.Context) (_ *Harness, returnErr error) {
 	if err := harness.waitForSwarm(ctx); err != nil {
 		return nil, err
 	}
-	if err := harness.startMinIO(ctx); err != nil {
+	if err := harness.startRustFS(ctx); err != nil {
 		return nil, err
 	}
 	if images := splitImages(os.Getenv("SB_TEST_IMAGES")); len(images) > 0 {
@@ -250,11 +250,11 @@ func (h *Harness) Workers() []string {
 	return append([]string(nil), h.workers...)
 }
 
-func (h *Harness) MinIOEndpoint() string {
-	return h.minioEndpoint
+func (h *Harness) S3Endpoint() string {
+	return h.s3Endpoint
 }
 
-func (h *Harness) MinIOCredentials() (string, string) {
+func (h *Harness) S3Credentials() (string, string) {
 	return "sb-integration-access-id", "sbtest-password-for-disposable-tests"
 }
 
@@ -330,19 +330,19 @@ func (h *Harness) startDind(ctx context.Context, name string) error {
 	return fmt.Errorf("DinD node %q did not become ready: %s", name, strings.TrimSpace(string(logs)))
 }
 
-func (h *Harness) startMinIO(ctx context.Context) error {
+func (h *Harness) startRustFS(ctx context.Context) error {
 	if _, err := h.outer(ctx,
 		"run", "--detach",
-		"--name", h.minio,
+		"--name", h.rustfs,
 		"--label", testLabel+"=true",
 		"--label", runLabel+"="+h.runID,
 		"--network", h.network,
-		"--network-alias", "minio",
-		"--env", "MINIO_ROOT_USER=sb-integration-access-id",
-		"--env", "MINIO_ROOT_PASSWORD=sbtest-password-for-disposable-tests",
-		minioImage, "server", "/data", "--console-address", ":9001",
+		"--network-alias", "rustfs",
+		"--env", "RUSTFS_ACCESS_KEY=sb-integration-access-id",
+		"--env", "RUSTFS_SECRET_KEY=sbtest-password-for-disposable-tests",
+		rustfsImage,
 	); err != nil {
-		return fmt.Errorf("start MinIO: %w", err)
+		return fmt.Errorf("start RustFS: %w", err)
 	}
 	_, err := h.outer(ctx,
 		"run", "--rm",
@@ -351,17 +351,17 @@ func (h *Harness) startMinIO(ctx context.Context) error {
 		"--network", h.network, curlImage,
 		"--fail", "--silent", "--show-error",
 		"--retry", "60", "--retry-connrefused", "--retry-delay", "1",
-		"http://minio:9000/minio/health/ready",
+		"http://rustfs:9000/health",
 	)
 	if err != nil {
-		logs, _ := h.outer(ctx, "logs", "--tail", "40", h.minio)
-		return fmt.Errorf("MinIO did not become ready: %w: %s", err, strings.TrimSpace(string(logs)))
+		logs, _ := h.outer(ctx, "logs", "--tail", "40", h.rustfs)
+		return fmt.Errorf("RustFS did not become ready: %w: %s", err, strings.TrimSpace(string(logs)))
 	}
-	ip, err := h.containerIP(ctx, h.minio)
+	ip, err := h.containerIP(ctx, h.rustfs)
 	if err != nil {
 		return err
 	}
-	h.minioEndpoint = "http://" + ip + ":9000"
+	h.s3Endpoint = "http://" + ip + ":9000"
 	return nil
 }
 

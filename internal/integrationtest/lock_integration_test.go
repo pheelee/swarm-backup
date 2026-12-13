@@ -28,7 +28,7 @@ func verifyBackupWaitsForPrune(
 	if err != nil {
 		t.Fatalf("listen on integration network: %v", err)
 	}
-	upstream, err := url.Parse(h.MinIOEndpoint())
+	upstream, err := url.Parse(h.S3Endpoint())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,8 +56,8 @@ func verifyBackupWaitsForPrune(
 		_ = server.Close()
 	}()
 
-	accessKey, secretKey := h.MinIOCredentials()
-	proxiedRepository := "s3:http://" + listener.Addr().String() + strings.TrimPrefix(repository, "s3:"+h.MinIOEndpoint())
+	accessKey, secretKey := h.S3Credentials()
+	proxiedRepository := "s3:http://" + listener.Addr().String() + strings.TrimPrefix(repository, "s3:"+h.S3Endpoint())
 	resticArgs := []string{
 		"docker", "run", "--rm", "--pull=never", "--tmpfs", "/tmp",
 		"--env", "AWS_ACCESS_KEY_ID=" + accessKey, "--env", "AWS_SECRET_ACCESS_KEY=" + secretKey,

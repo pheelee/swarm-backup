@@ -40,3 +40,12 @@ in both directions:
 The restore jobs also reported content and metadata verification successful.
 This tests arm64 userspace and kernel behavior under emulation, not a native
 arm64 machine or its storage hardware.
+
+## 2026-12-13: RustFS integration
+
+The integration suite ran on an isolated amd64 QEMU guest on `arch`, using
+RustFS 1.0.7 and Docker 27.5.1 DinD nodes. All tests passed except the recovery
+runbook, which exposed that Docker image export does not retain the registry
+digest reference. After fixing the image transfer, `TestRecoveryRunbooks`
+passed separately, including the whole-Swarm recovery with RustFS storage.
+The harness removed its test containers, networks and temporary image tag.

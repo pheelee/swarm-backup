@@ -25,7 +25,18 @@ func TestRecoveryRunbooks(t *testing.T) {
 			t.Errorf("clean up runbook cluster: %v", err)
 		}
 	}()
-	if err := h.LoadImages(ctx, minioImage); err != nil {
+	rustfsLocalImage := h.runID + "-rustfs:integration"
+	if output, err := h.outer(ctx, "tag", rustfsImage, rustfsLocalImage); err != nil {
+		t.Fatalf("tag pinned RustFS image for test nodes: %v: %s", err, output)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
+		defer stop()
+		if output, err := h.outer(cleanup, "image", "rm", rustfsLocalImage); err != nil {
+			t.Errorf("remove temporary RustFS image tag: %v: %s", err, output)
+		}
+	}()
+	if err := h.LoadImages(ctx, rustfsLocalImage); err != nil {
 		t.Fatal(err)
 	}
 	manager := h.Manager()
@@ -47,22 +58,22 @@ func TestRecoveryRunbooks(t *testing.T) {
 	const (
 		volume    = "runbook-data"
 		s3volume  = "runbook-s3"
-		s3service = "runbook-minio"
+		s3service = "runbook-rustfs"
 		workload  = "runbook-app"
 	)
 	endpoint := "http://" + managerIP + ":19000"
 	repository := "s3:" + endpoint + "/runbook/repo"
-	accessKey, secretKey := h.MinIOCredentials()
+	accessKey, secretKey := h.S3Credentials()
 	startS3 := func() {
 		t.Helper()
-		run(manager, "docker", "service", "create", "--name", s3service,
+		run(manager, "docker", "service", "create", "--name", s3service, "--no-resolve-image",
 			"--constraint", "node.hostname=="+managerName, "--publish", "19000:9000",
 			"--mount", "type=volume,source="+s3volume+",target=/data",
-			"--env", "MINIO_ROOT_USER="+accessKey, "--env", "MINIO_ROOT_PASSWORD="+secretKey,
-			minioImage, "server", "/data", "--console-address", ":9001")
+			"--env", "RUSTFS_ACCESS_KEY="+accessKey, "--env", "RUSTFS_SECRET_KEY="+secretKey,
+			rustfsLocalImage)
 		output, err := h.outer(ctx, "run", "--rm", "--label", testLabel+"=true", "--label", runLabel+"="+h.runID,
 			"--network", h.network, curlImage, "--fail", "--silent", "--show-error",
-			"--retry", "60", "--retry-connrefused", "--retry-delay", "1", endpoint+"/minio/health/ready")
+			"--retry", "60", "--retry-connrefused", "--retry-delay", "1", endpoint+"/health")
 		if err != nil {
 			t.Fatalf("runbook S3 did not become ready: %v: %s", err, output)
 		}

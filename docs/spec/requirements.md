@@ -176,7 +176,7 @@ Conventions
 
 ## R21 Tests
 
-- **R21.1** Integration tests shall use MinIO as the S3 stand-in and a multi-node Swarm built from docker-in-docker nodes. [I]
+- **R21.1** Integration tests shall use RustFS as the S3 stand-in and a multi-node Swarm built from docker-in-docker nodes. [I]
 - **R21.2** The cross-node test shall back up on node A, restore on node B, and assert byte-identical content and preserved metadata (R5.1, R5.2). [I]
 - **R21.3** Cross-architecture restore is not tested in CI (amd64-only runners). It shall be checked manually once per release on a mixed-arch cluster (backup on amd64 → restore on arm64 and the reverse) with the same manifest comparer as R21.2. [M]
 - **R21.4** Failure injection shall cover: agent killed mid-lease, manager killed mid-quiesce, redeploy during the window, manager unreachable. [F]

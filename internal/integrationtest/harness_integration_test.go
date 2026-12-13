@@ -41,8 +41,8 @@ func TestDindSwarmHarnessReady(t *testing.T) {
 		t.Fatalf("harness did not create one manager and two workers: manager=%q workers=%v",
 			integrationHarness.Manager(), integrationHarness.Workers())
 	}
-	if integrationHarness.MinIOEndpoint() == "" {
-		t.Fatal("harness did not start MinIO")
+	if integrationHarness.S3Endpoint() == "" {
+		t.Fatal("harness did not start RustFS")
 	}
 }
 

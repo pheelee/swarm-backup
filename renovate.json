@@ -25,20 +25,11 @@
     },
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^Dockerfile$/"],
-      "matchStrings": [
-        "ARG MINIO_VERSION=(?<currentValue>RELEASE\\.[^\\s]+)"
-      ],
-      "depNameTemplate": "minio/minio",
-      "datasourceTemplate": "github-releases",
-      "versioningTemplate": "loose"
-    },
-    {
-      "customType": "regex",
       "managerFilePatterns": ["/internal/integrationtest/selection\\.go$/"],
       "matchStrings": [
         "dindImage\\s*=\\s*\"(?<depName>docker):(?<currentValue>[^\"-]+)-dind\"",
-        "curlImage\\s*=\\s*\"(?<depName>curlimages/curl):(?<currentValue>[^\"]+)\""
+        "curlImage\\s*=\\s*\"(?<depName>curlimages/curl):(?<currentValue>[^\"]+)\"",
+        "rustfsImage\\s*=\\s*\"(?<depName>rustfs/rustfs):(?<currentValue>[^\"@]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
       ],
       "datasourceTemplate": "docker",
       "versioningTemplate": "docker"

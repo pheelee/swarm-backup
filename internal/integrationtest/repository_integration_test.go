@@ -17,15 +17,15 @@ func TestRepositoryCommands(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Minute)
 	defer cancel()
 	h := integrationHarness
-	accessKey, secretKey := h.MinIOCredentials()
-	repository := "s3:" + h.MinIOEndpoint() + "/sbtest-repository/repo"
+	accessKey, secretKey := h.S3Credentials()
+	repository := "s3:" + h.S3Endpoint() + "/sbtest-repository/repo"
 	if output, err := h.outer(ctx, "run", "--rm",
 		"--label", testLabel+"=true", "--label", runLabel+"="+h.runID,
 		"--network", h.network, curlImage,
 		"--fail", "--silent", "--show-error",
 		"--aws-sigv4", "aws:amz:us-east-1:s3",
 		"--user", accessKey+":"+secretKey,
-		"-X", "PUT", "http://minio:9000/sbtest-repository"); err != nil {
+		"-X", "PUT", "http://rustfs:9000/sbtest-repository"); err != nil {
 		t.Fatalf("create test bucket: %v: %s", err, output)
 	}
 	directEnv := map[string]string{
@@ -85,7 +85,7 @@ func TestRepositoryCommands(t *testing.T) {
 		}
 		return strings.Join(result, "\n")
 	}
-	swarmEnv["SB_REPOSITORY"] = "s3:" + h.MinIOEndpoint() + "/sbtest-repository/swarm"
+	swarmEnv["SB_REPOSITORY"] = "s3:" + h.S3Endpoint() + "/sbtest-repository/swarm"
 	if got := runSwarm("init"); got != "Repository initialized." {
 		t.Fatalf("first swarm init = %q", got)
 	}

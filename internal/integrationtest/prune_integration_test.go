@@ -30,7 +30,7 @@ type integrationRestic struct {
 }
 
 func (c integrationRestic) Run(ctx context.Context, command string, args ...string) (restic.Result, error) {
-	accessKey, secretKey := c.h.MinIOCredentials()
+	accessKey, secretKey := c.h.S3Credentials()
 	run := []string{
 		"docker", "run", "--rm", "--pull=never", "--tmpfs", "/tmp",
 		"--env", "AWS_ACCESS_KEY_ID=" + accessKey, "--env", "AWS_SECRET_ACCESS_KEY=" + secretKey,
@@ -67,7 +67,7 @@ func (c interruptedPruneRestic) Run(ctx context.Context, command string, args ..
 	if command != "prune" {
 		return c.integrationRestic.Run(ctx, command, args...)
 	}
-	accessKey, secretKey := c.h.MinIOCredentials()
+	accessKey, secretKey := c.h.S3Credentials()
 	run := []string{
 		"docker", "run", "--rm", "--pull=never", "--name", c.name, "--tmpfs", "/tmp",
 		"--env", "AWS_ACCESS_KEY_ID=" + accessKey, "--env", "AWS_SECRET_ACCESS_KEY=" + secretKey,
@@ -91,16 +91,16 @@ func TestPruneRetentionAndMoveOverlap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	h := integrationHarness
-	accessKey, secretKey := h.MinIOCredentials()
+	accessKey, secretKey := h.S3Credentials()
 	output, err := h.outer(ctx, "run", "--rm",
 		"--label", testLabel+"=true", "--label", runLabel+"="+h.runID,
 		"--network", h.network, curlImage,
 		"--fail", "--silent", "--show-error", "--aws-sigv4", "aws:amz:us-east-1:s3",
-		"--user", accessKey+":"+secretKey, "-X", "PUT", "http://minio:9000/sbtest-prune")
+		"--user", accessKey+":"+secretKey, "-X", "PUT", "http://rustfs:9000/sbtest-prune")
 	if err != nil {
 		t.Fatalf("create prune test bucket: %v: %s", err, output)
 	}
-	client := integrationRestic{h: h, repository: "s3:" + h.MinIOEndpoint() + "/sbtest-prune/repo"}
+	client := integrationRestic{h: h, repository: "s3:" + h.S3Endpoint() + "/sbtest-prune/repo"}
 	if _, err := client.Run(ctx, "init"); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func verifyInterruptedPruneRerun(t *testing.T, ctx context.Context, h *Harness, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	upstream, err := url.Parse(h.MinIOEndpoint())
+	upstream, err := url.Parse(h.S3Endpoint())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func verifyInterruptedPruneRerun(t *testing.T, ctx context.Context, h *Harness, 
 	var logs bytes.Buffer
 	wrapped := interruptedPruneRestic{
 		integrationRestic: client,
-		repository:        "s3:http://" + listener.Addr().String() + strings.TrimPrefix(client.repository, "s3:"+h.MinIOEndpoint()),
+		repository:        "s3:http://" + listener.Addr().String() + strings.TrimPrefix(client.repository, "s3:"+h.S3Endpoint()),
 		name:              h.runID + "-interrupted-prune",
 	}
 	service, err := prune.New(config.Config{

@@ -74,23 +74,3 @@ COPY --from=build /out/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.
 COPY --from=build /out/zoneinfo /usr/share/zoneinfo
 ENV PATH=/usr/local/bin
 ENTRYPOINT ["/usr/local/bin/sb"]
-
-FROM build AS integration-minio-download
-ARG MINIO_VERSION=RELEASE.2025-02-07T23-21-09Z
-ARG MINIO_SHA256_AMD64=5a1b5bc661f0b8fd55eee530ea472205e77624718e31f7b4402bc269299501d5
-ARG MINIO_SHA256_ARM64=81c7d029558bb7e16b36dbbabe4578267ee22985701baee83fa262060e6a2a95
-RUN set -eu; \
-    case "${TARGETARCH}" in \
-      amd64) checksum="${MINIO_SHA256_AMD64}" ;; \
-      arm64) checksum="${MINIO_SHA256_ARM64}" ;; \
-      *) echo "unsupported target architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    curl --fail --location --silent --show-error --retry 3 \
-      "https://github.com/minio/minio/releases/download/${MINIO_VERSION}/minio.linux-${TARGETARCH}.${MINIO_VERSION}" \
-      --output /out/minio; \
-    printf '%s  %s\n' "${checksum}" /out/minio | sha256sum -c -; \
-    chmod 0755 /out/minio
-
-FROM scratch AS integration-minio
-COPY --from=integration-minio-download /out/minio /minio
-ENTRYPOINT ["/minio"]
