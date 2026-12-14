@@ -15,6 +15,13 @@ import (
 
 func TestQuiescerScalesReplicatedServiceAndRestoresExactReplicaCount(t *testing.T) {
 	client := newFakeQuiesceClient(replicatedQuiesceService(4))
+	client.afterUpdate = func(c *fakeQuiesceClient, id string, _ dockermanager.ServicePatch) {
+		service := c.services[id]
+		if !hasQuiesceRecord(service.Spec.Labels) || *service.Spec.Mode.Replicated.Replicas != 0 {
+			t.Fatal("quiesce record and scale-down were not committed atomically")
+		}
+		c.afterUpdate = nil
+	}
 	quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
 	lease, err := quiescer.Quiesce(context.Background(), validQuiesceRequest())
 	if err != nil {
@@ -24,7 +31,7 @@ func TestQuiescerScalesReplicatedServiceAndRestoresExactReplicaCount(t *testing.
 	if got := *service.Spec.Mode.Replicated.Replicas; got != 0 {
 		t.Fatalf("quiesced replicas = %d, want 0", got)
 	}
-	if !hasQuiesceRecord(service.Spec.Labels) || service.Spec.Labels[QuiesceVersionLabel] == "" {
+	if !hasQuiesceRecord(service.Spec.Labels) {
 		t.Fatalf("quiesce labels were not persisted: %v", service.Spec.Labels)
 	}
 	if err := quiescer.Release(context.Background(), lease.ID, "failed"); err != nil {
@@ -154,12 +161,153 @@ func TestQuiescerReleaseDoesNotOverwriteServiceDrift(t *testing.T) {
 	}
 }
 
+func TestQuiescerReconcilesInterruptedUpdate(t *testing.T) {
+	for _, applied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("applied=%t", applied), func(t *testing.T) {
+			client := newFakeQuiesceClient(replicatedQuiesceService(3))
+			client.updateErr = errors.New("update interrupted")
+			client.failUpdate = 1
+			client.applyFailedUpdate = applied
+			quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
+			lease, err := quiescer.Quiesce(context.Background(), validQuiesceRequest())
+			if applied {
+				if err != nil {
+					t.Fatalf("committed update was not recognized: %v", err)
+				}
+				if err := quiescer.Release(context.Background(), lease.ID, "ok"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil {
+				t.Fatal("Quiesce succeeded after a rejected update")
+			}
+			service := client.services["service-id"]
+			if got := *service.Spec.Mode.Replicated.Replicas; got != 3 || hasQuiesceRecord(service.Spec.Labels) {
+				t.Fatalf("interrupted update left replicas=%d labels=%v", got, service.Spec.Labels)
+			}
+		})
+	}
+}
+
+func TestQuiescerRetriesVersionConflictOnlyWithoutSpecDrift(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drift=%t", drift), func(t *testing.T) {
+			client := newFakeQuiesceClient(replicatedQuiesceService(3))
+			service := client.services["service-id"]
+			client.beforeUpdate = func(c *fakeQuiesceClient, id string) {
+				c.beforeUpdate = nil
+				current := c.services[id]
+				current.Version.Index += 43
+				if drift {
+					current.Spec.Labels["application"] = "externally-changed"
+				}
+				c.services[id] = current
+			}
+			quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
+			zero := uint64(0)
+			err := quiescer.updateService(context.Background(), service, dockermanager.ServicePatch{Replicas: &zero})
+			if drift {
+				if err == nil {
+					t.Fatal("update succeeded despite external spec changes")
+				}
+				current := client.services[service.ID]
+				if *current.Spec.Mode.Replicated.Replicas != 3 ||
+					current.Spec.Labels["application"] != "externally-changed" {
+					t.Fatal("update overwrote external changes")
+				}
+			} else if err != nil || *client.services[service.ID].Spec.Mode.Replicated.Replicas != 0 {
+				t.Fatalf("version-only conflict was not retried safely: %v", err)
+			}
+		})
+	}
+}
+
+func TestQuiescerRecoversBeforeScaleDown(t *testing.T) {
+	service := replicatedQuiesceService(3)
+	record, patch, err := makeQuiesceChange(service, validQuiesceRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.At = time.Now()
+	record.OriginalSpecHash, err = quiesceSpecHash(service.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiesced, err := dockermanager.ApplyPatch(service.Spec, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.QuiescedSpecHash, err = quiesceSpecHash(quiesced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := EncodeQuiesceRecord(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, err := QuiesceLabel("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Spec.Labels[label] = encoded
+	client := newFakeQuiesceClient(service)
+	quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
+	if err := quiescer.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if hasQuiesceRecord(client.services["service-id"].Spec.Labels) {
+		t.Fatal("recovery left a record on a service that was never scaled down")
+	}
+}
+
+func TestQuiescerReleaseAllowsVersionChangeWithoutSpecDrift(t *testing.T) {
+	client := newFakeQuiesceClient(replicatedQuiesceService(3))
+	quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
+	lease, err := quiescer.Quiesce(context.Background(), validQuiesceRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := client.services["service-id"]
+	service.Version.Index += 43
+	client.services[service.ID] = service
+	if err := quiescer.Release(context.Background(), lease.ID, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if got := *client.services[service.ID].Spec.Mode.Replicated.Replicas; got != 3 {
+		t.Fatalf("replicas=%d, want 3", got)
+	}
+}
+
+func TestQuiescerRecoversLegacyVersionRecord(t *testing.T) {
+	service := replicatedQuiesceService(0)
+	replicas := uint64(3)
+	record, err := EncodeQuiesceRecord(QuiesceRecord{
+		Kind: "replicas", Prev: &replicas, At: time.Now(), Target: "volume:db",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, err := QuiesceLabel("0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Spec.Labels[label] = record
+	service.Spec.Labels[QuiesceVersionLabel] = EncodeQuiesceVersion(service.Version.Index)
+	client := newFakeQuiesceClient(service)
+	quiescer := newTestQuiescer(t, client, 100*time.Millisecond)
+	if err := quiescer.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := *client.services[service.ID].Spec.Mode.Replicated.Replicas; got != 3 {
+		t.Fatalf("legacy recovery restored replicas=%d, want 3", got)
+	}
+}
+
 func TestQuiescerRefusesRedeployAfterRecordingState(t *testing.T) {
 	for _, removeRecord := range []bool{false, true} {
 		t.Run(fmt.Sprintf("remove-record=%t", removeRecord), func(t *testing.T) {
 			client := newFakeQuiesceClient(replicatedQuiesceService(3))
 			client.afterUpdate = func(c *fakeQuiesceClient, id string, patch dockermanager.ServicePatch) {
-				if len(patch.SetLabels) == 0 || patch.Replicas != nil {
+				if len(patch.SetLabels) == 0 {
 					return
 				}
 				service := c.services[id]
@@ -379,9 +527,14 @@ func globalQuiesceService() swarm.Service {
 }
 
 type fakeQuiesceClient struct {
-	services    map[string]swarm.Service
-	tasks       []swarm.Task
-	afterUpdate func(*fakeQuiesceClient, string, dockermanager.ServicePatch)
+	services          map[string]swarm.Service
+	tasks             []swarm.Task
+	afterUpdate       func(*fakeQuiesceClient, string, dockermanager.ServicePatch)
+	beforeUpdate      func(*fakeQuiesceClient, string)
+	updates           int
+	failUpdate        int
+	applyFailedUpdate bool
+	updateErr         error
 }
 
 func newFakeQuiesceClient(service swarm.Service) *fakeQuiesceClient {
@@ -414,9 +567,17 @@ func (c *fakeQuiesceClient) ServiceUpdate(
 	version uint64,
 	patch dockermanager.ServicePatch,
 ) ([]string, error) {
+	if c.beforeUpdate != nil {
+		c.beforeUpdate(c, id)
+	}
 	service := c.services[id]
 	if service.Version.Index != version {
-		return nil, errors.New("service version conflict")
+		return nil, dockermanager.ErrServiceVersionConflict
+	}
+	c.updates++
+	fail := c.updates == c.failUpdate
+	if fail && !c.applyFailedUpdate {
+		return nil, c.updateErr
 	}
 	if patch.Replicas != nil {
 		replicas := *patch.Replicas
@@ -442,10 +603,14 @@ func (c *fakeQuiesceClient) ServiceUpdate(
 		}
 		service.Spec.Labels = labels
 	}
-	service.Version.Index++
+	// Swarm versions are cluster-wide indexes, not per-service counters.
+	service.Version.Index += 17
 	c.services[id] = service
 	if c.afterUpdate != nil {
 		c.afterUpdate(c, id, patch)
+	}
+	if fail {
+		return nil, c.updateErr
 	}
 	return nil, nil
 }

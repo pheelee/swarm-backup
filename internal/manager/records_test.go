@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -11,6 +12,8 @@ func TestQuiesceRecordsRoundTrip(t *testing.T) {
 	tests := []QuiesceRecord{
 		{Kind: "replicas", Prev: &replicas, At: now, Target: "volume:db"},
 		{Kind: "constraint", Added: "node.id!=node-1", At: now, Target: "volume:cache"},
+		{Kind: "replicas", Prev: &replicas, At: now, Target: "volume:db",
+			OriginalSpecHash: strings.Repeat("a", 64), QuiescedSpecHash: strings.Repeat("b", 64)},
 	}
 	for _, test := range tests {
 		encoded, err := EncodeQuiesceRecord(test)
@@ -22,8 +25,27 @@ func TestQuiesceRecordsRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Kind != test.Kind || got.Target != test.Target || !got.At.Equal(test.At) ||
-			got.Added != test.Added || !sameUint64(got.Prev, test.Prev) {
+			got.Added != test.Added || !sameUint64(got.Prev, test.Prev) ||
+			got.OriginalSpecHash != test.OriginalSpecHash || got.QuiescedSpecHash != test.QuiescedSpecHash {
 			t.Fatalf("record round-trip = %+v, want %+v", got, test)
+		}
+	}
+}
+
+func TestQuiesceRecordRejectsInvalidSpecHashes(t *testing.T) {
+	for _, hashes := range [][2]string{
+		{strings.Repeat("a", 64), ""},
+		{"", strings.Repeat("b", 64)},
+		{"invalid", strings.Repeat("b", 64)},
+		{strings.Repeat("a", 64), strings.Repeat("B", 64)},
+	} {
+		replicas := uint64(1)
+		record := QuiesceRecord{
+			Kind: "replicas", Prev: &replicas, At: time.Now(), Target: "volume:db",
+			OriginalSpecHash: hashes[0], QuiescedSpecHash: hashes[1],
+		}
+		if _, err := EncodeQuiesceRecord(record); err == nil {
+			t.Errorf("accepted invalid spec hashes: %v", hashes)
 		}
 	}
 }

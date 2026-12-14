@@ -2,8 +2,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pheelee/swarm-backup/internal/dockeragent"
 )
@@ -151,5 +154,101 @@ func TestLocalVolumeConsumersIgnoresBackupContainers(t *testing.T) {
 	if len(consumers) != 3 || consumers[0] != "app-a" ||
 		consumers[1] != "app-b" || consumers[2] != "other-job" {
 		t.Fatalf("local volume consumers = %v", consumers)
+	}
+}
+
+type removingConsumerDocker struct {
+	selfContainerDocker
+	lists  int
+	onList func()
+}
+
+func (d *removingConsumerDocker) ContainerList(context.Context, map[string][]string) ([]dockeragent.Container, error) {
+	d.lists++
+	if d.onList != nil {
+		d.onList()
+	}
+	if d.lists == 1 {
+		return d.candidates, nil
+	}
+	return nil, nil
+}
+
+func leasedVolumeConsumer(state string) dockeragent.Container {
+	return dockeragent.Container{
+		ID: "task-container", State: state,
+		Labels: map[string]string{
+			"com.docker.swarm.service.id": "service-id",
+			"com.docker.swarm.task.id":    "task-id",
+		},
+		Mounts: []dockeragent.Mount{{Type: "volume", Name: "db"}},
+	}
+}
+
+func TestWaitForNoLocalVolumeConsumerWaitsForLeasedTaskRemoval(t *testing.T) {
+	for _, state := range []string{"running", "exited", "removing"} {
+		t.Run(state, func(t *testing.T) {
+			docker := &removingConsumerDocker{selfContainerDocker: selfContainerDocker{
+				candidates: []dockeragent.Container{leasedVolumeConsumer(state)},
+			}}
+			if err := WaitForNoLocalVolumeConsumer(
+				context.Background(), docker, "db", "job", []string{"service-id"},
+			); err != nil {
+				t.Fatal(err)
+			}
+			if docker.lists != 2 {
+				t.Fatalf("consumer was not rechecked before proceeding: %d lists", docker.lists)
+			}
+		})
+	}
+}
+
+func TestWaitForNoLocalVolumeConsumerRefusesUnleasedContainers(t *testing.T) {
+	for _, state := range []string{"running", "exited"} {
+		for _, labels := range []map[string]string{
+			nil,
+			{"com.docker.swarm.service.id": "other-service", "com.docker.swarm.task.id": "task-id"},
+			{"com.docker.swarm.service.id": "service-id"},
+		} {
+			consumer := leasedVolumeConsumer(state)
+			consumer.Labels = labels
+			leased := leasedVolumeConsumer("exited")
+			leased.ID = "a-leased-task"
+			docker := &removingConsumerDocker{selfContainerDocker: selfContainerDocker{
+				candidates: []dockeragent.Container{leased, consumer},
+			}}
+			err := WaitForNoLocalVolumeConsumer(context.Background(), docker, "db", "job", []string{"service-id"})
+			if err == nil || !strings.Contains(err.Error(), "task-container") || docker.lists != 1 {
+				t.Fatalf("unleased consumer was not refused immediately: err=%v lists=%d", err, docker.lists)
+			}
+		}
+	}
+}
+
+func TestWaitForNoLocalVolumeConsumerTimesOutWithConsumerDetails(t *testing.T) {
+	for _, state := range []string{"running", "exited"} {
+		t.Run(state, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			docker := selfContainerDocker{candidates: []dockeragent.Container{leasedVolumeConsumer(state)}}
+			err := WaitForNoLocalVolumeConsumer(ctx, docker, "db", "job", []string{"service-id"})
+			if !errors.Is(err, context.DeadlineExceeded) ||
+				!strings.Contains(err.Error(), "task-container") || !strings.Contains(err.Error(), "volume db") {
+				t.Fatalf("wait timeout did not preserve consumer details: %v", err)
+			}
+		})
+	}
+}
+
+func TestWaitForNoLocalVolumeConsumerHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	docker := &removingConsumerDocker{
+		selfContainerDocker: selfContainerDocker{candidates: []dockeragent.Container{leasedVolumeConsumer("exited")}},
+		onList:              cancel,
+	}
+	err := WaitForNoLocalVolumeConsumer(ctx, docker, "db", "job", []string{"service-id"})
+	if !errors.Is(err, context.Canceled) || docker.lists != 1 {
+		t.Fatalf("wait ignored cancellation: err=%v lists=%d", err, docker.lists)
 	}
 }

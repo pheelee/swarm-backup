@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -39,6 +40,71 @@ func LocalVolumeConsumers(
 	docker dockeragent.JobClient,
 	volumeName, selfContainerID string,
 ) ([]string, error) {
+	containers, err := localVolumeConsumerContainers(ctx, docker, volumeName, selfContainerID)
+	if err != nil {
+		return nil, err
+	}
+	var consumers []string
+	for _, container := range containers {
+		consumers = append(consumers, container.ID)
+	}
+	return consumers, nil
+}
+
+func WaitForNoLocalVolumeConsumer(
+	ctx context.Context,
+	docker dockeragent.JobClient,
+	volumeName, selfContainerID string,
+	serviceIDs []string,
+) error {
+	if ctx == nil {
+		return errors.New("volume consumer wait context is required")
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var consumerErr error
+	for {
+		if err := waitCtx.Err(); err != nil {
+			return errors.Join(err, consumerErr)
+		}
+		containers, err := localVolumeConsumerContainers(waitCtx, docker, volumeName, selfContainerID)
+		if err != nil {
+			return errors.Join(err, consumerErr)
+		}
+		consumerErr = nil
+		if len(containers) > 0 {
+			consumerErr = fmt.Errorf("container %s still mounts volume %s", containers[0].ID, volumeName)
+		}
+		if err := waitCtx.Err(); err != nil {
+			return errors.Join(err, consumerErr)
+		}
+		if len(containers) == 0 {
+			return nil
+		}
+		for _, container := range containers {
+			if container.Labels["com.docker.swarm.task.id"] == "" ||
+				!slices.Contains(serviceIDs, container.Labels["com.docker.swarm.service.id"]) {
+				return fmt.Errorf("container %s still mounts volume %s", container.ID, volumeName)
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			return errors.Join(
+				fmt.Errorf("wait for quiesced containers to release volume %s: %w", volumeName, waitCtx.Err()),
+				consumerErr,
+			)
+		case <-ticker.C:
+		}
+	}
+}
+
+func localVolumeConsumerContainers(
+	ctx context.Context,
+	docker dockeragent.JobClient,
+	volumeName, selfContainerID string,
+) ([]dockeragent.Container, error) {
 	if docker == nil {
 		return nil, errors.New("node-local Docker client is unavailable for volume consumer check")
 	}
@@ -46,19 +112,19 @@ func LocalVolumeConsumers(
 	if err != nil {
 		return nil, fmt.Errorf("list local containers mounting volume: %w", err)
 	}
-	var consumers []string
+	var consumers []dockeragent.Container
 	for _, container := range containers {
 		if container.ID == selfContainerID || container.Labels["swarm-backup.component"] == "agent" {
 			continue
 		}
 		for _, mount := range container.Mounts {
 			if mount.Type == "volume" && mount.Name == volumeName {
-				consumers = append(consumers, container.ID)
+				consumers = append(consumers, container)
 				break
 			}
 		}
 	}
-	sort.Strings(consumers)
+	sort.Slice(consumers, func(i, j int) bool { return consumers[i].ID < consumers[j].ID })
 	return consumers, nil
 }
 

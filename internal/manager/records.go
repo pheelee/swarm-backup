@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,16 +10,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/docker/docker/api/types/swarm"
 )
 
 const QuiesceVersionLabel = "swarm-backup.quiesce.version"
 
 type QuiesceRecord struct {
-	Kind   string    `json:"kind"`
-	Prev   *uint64   `json:"prev,omitempty"`
-	Added  string    `json:"added,omitempty"`
-	At     time.Time `json:"at"`
-	Target string    `json:"target"`
+	Kind             string    `json:"kind"`
+	Prev             *uint64   `json:"prev,omitempty"`
+	Added            string    `json:"added,omitempty"`
+	At               time.Time `json:"at"`
+	Target           string    `json:"target"`
+	OriginalSpecHash string    `json:"original_spec_hash,omitempty"`
+	QuiescedSpecHash string    `json:"quiesced_spec_hash,omitempty"`
 }
 
 func QuiesceLabel(leaseID string) (string, error) {
@@ -74,9 +80,33 @@ func DecodeQuiesceVersion(value string) (uint64, error) {
 	return version, nil
 }
 
+func quiesceSpecHash(spec swarm.ServiceSpec) (string, error) {
+	labels := make(map[string]string, len(spec.Labels))
+	for key, value := range spec.Labels {
+		if !strings.HasPrefix(key, quiesceRecordPrefix) {
+			labels[key] = value
+		}
+	}
+	spec.Labels = labels
+	encoded, err := json.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("encode quiesce service specification: %w", err)
+	}
+	hash := sha256.Sum256(encoded)
+	return hex.EncodeToString(hash[:]), nil
+}
+
 func validateQuiesceRecord(record QuiesceRecord) error {
 	if record.Target == "" || record.At.IsZero() {
 		return errors.New("quiesce record requires a target and timestamp")
+	}
+	if record.OriginalSpecHash != "" || record.QuiescedSpecHash != "" {
+		for _, value := range []string{record.OriginalSpecHash, record.QuiescedSpecHash} {
+			decoded, err := hex.DecodeString(value)
+			if err != nil || len(decoded) != sha256.Size || value != strings.ToLower(value) {
+				return errors.New("quiesce record requires valid original and quiesced spec hashes")
+			}
+		}
 	}
 	switch record.Kind {
 	case "replicas":

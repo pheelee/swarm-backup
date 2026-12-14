@@ -105,6 +105,7 @@ func (q *ManagerQuiescer) AcquireForPurpose(
 	lease := &managerLease{
 		client: q, id: response.Lease, target: target, nodeID: nodeID,
 		ctx: leaseCtx, cancel: leaseCancel, done: make(chan struct{}),
+		services: response.Services,
 	}
 	go lease.renewLoop()
 	return lease, nil
@@ -185,13 +186,14 @@ func newManagerRequestID() (string, error) {
 }
 
 type managerLease struct {
-	client *ManagerQuiescer
-	id     string
-	target string
-	nodeID string
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	client   *ManagerQuiescer
+	id       string
+	target   string
+	nodeID   string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	services []string
 
 	mu          sync.Mutex
 	renewErr    error
@@ -202,6 +204,10 @@ type managerLease struct {
 
 func (l *managerLease) Context() context.Context {
 	return l.ctx
+}
+
+func (l *managerLease) Services() []string {
+	return append([]string(nil), l.services...)
 }
 
 func (l *managerLease) Err() error {

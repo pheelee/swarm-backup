@@ -165,10 +165,21 @@ func runRestoreWorker(
 		restoreCtx = lease.Context()
 	}
 
-	result, resultErr := executeRestoreWorker(
-		restoreCtx, cfg, resticClient, docker, selfID, info.Name,
-		options, selected, restoreTargetPath,
-	)
+	result = restoreWorkerResult{Target: options.Target, Destination: options.Destination, SnapshotID: selected.ID}
+	var resultErr error
+	if lease != nil && !options.Force {
+		if err := agent.WaitForNoLocalVolumeConsumer(
+			restoreCtx, docker, options.Destination, selfID, lease.Services(),
+		); err != nil {
+			resultErr = fmt.Errorf("%w: restore destination is in use: %w", ErrRestorePrecondition, err)
+		}
+	}
+	if resultErr == nil {
+		result, resultErr = executeRestoreWorker(
+			restoreCtx, cfg, resticClient, docker, selfID, info.Name,
+			options, selected, restoreTargetPath,
+		)
+	}
 	if lease != nil {
 		releaseCtx, cancel, timeoutErr := resilience.WithTimeout(
 			context.WithoutCancel(ctx), workerDockerTO,

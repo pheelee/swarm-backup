@@ -91,6 +91,7 @@ type fakeLease struct {
 	err      error
 	leaseCtx context.Context
 	leaseErr error
+	services []string
 }
 
 func (l *fakeLease) Context() context.Context {
@@ -98,6 +99,10 @@ func (l *fakeLease) Context() context.Context {
 		return l.leaseCtx
 	}
 	return context.Background()
+}
+
+func (l *fakeLease) Services() []string {
+	return l.services
 }
 
 func (l *fakeLease) Err() error {
@@ -348,6 +353,49 @@ func TestStopModeAlwaysReleasesLeaseAndChecksLocalConsumers(t *testing.T) {
 	}
 	if len(resticClient.calls) != 1 || docker.listQuery["volume"][0] != "db" {
 		t.Fatalf("unexpected stop-mode calls: restic=%+v query=%+v", resticClient.calls, docker.listQuery)
+	}
+}
+
+func TestStopModeWaitsForRemovedContainersBeforeBackingUp(t *testing.T) {
+	docker := &removingConsumerDocker{selfContainerDocker: selfContainerDocker{
+		candidates: []dockeragent.Container{leasedVolumeConsumer("exited")},
+	}}
+	lease := &fakeLease{services: []string{"service-id"}}
+	resticClient := &fakeRestic{onBackup: func([]string) error {
+		if docker.lists < 2 {
+			t.Fatal("backup started before the quiesced container was removed")
+		}
+		return nil
+	}}
+	runner := newTestRunner(resticClient, &fakeSourceVerifier{}, &fakeAlertSink{})
+	runner.Docker = docker
+	runner.Quiescer = fakeQuiescer{lease: lease}
+	summary, err := runner.Run(context.Background(), "worker-a", []Target{testTarget("db", config.ConsistencyStop, nil)}, 0)
+	if err != nil || summary.Succeeded != 1 || summary.SkippedStop != 0 || !lease.released {
+		t.Fatalf("backup after container removal failed: summary=%+v err=%v released=%t", summary, err, lease.released)
+	}
+}
+
+func TestStopModeAbortsAndReleasesWhenLeaseFailsDuringContainerWait(t *testing.T) {
+	leaseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lease := &fakeLease{leaseCtx: leaseCtx, services: []string{"service-id"}}
+	docker := &removingConsumerDocker{
+		selfContainerDocker: selfContainerDocker{candidates: []dockeragent.Container{leasedVolumeConsumer("exited")}},
+		onList: func() {
+			lease.leaseErr = errors.New("renew rejected")
+			cancel()
+		},
+	}
+	resticClient := &fakeRestic{}
+	runner := newTestRunner(resticClient, &fakeSourceVerifier{}, &fakeAlertSink{})
+	runner.Docker = docker
+	runner.Quiescer = fakeQuiescer{lease: lease}
+	summary, err := runner.Run(context.Background(), "worker-a", []Target{testTarget("db", config.ConsistencyStop, nil)}, 0)
+	if err != nil || summary.Failed != 1 || summary.SkippedStop != 0 ||
+		!lease.released || !errors.Is(lease.result, context.Canceled) || len(resticClient.calls) != 0 {
+		t.Fatalf("backup did not abort and release its failed lease: summary=%+v err=%v lease=%+v calls=%v",
+			summary, err, lease, resticClient.calls)
 	}
 }
 

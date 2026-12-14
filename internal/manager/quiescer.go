@@ -342,6 +342,18 @@ func (q *Quiescer) quiesceService(ctx context.Context, id string, request Quiesc
 	if record.Kind == "" {
 		return nil
 	}
+	record.OriginalSpecHash, err = quiesceSpecHash(service.Spec)
+	if err != nil {
+		return err
+	}
+	quiescedSpec, err := dockermanager.ApplyPatch(service.Spec, patch)
+	if err != nil {
+		return err
+	}
+	record.QuiescedSpecHash, err = quiesceSpecHash(quiescedSpec)
+	if err != nil {
+		return err
+	}
 	record.At = q.now()
 	label, err := QuiesceLabel(leaseID)
 	if err != nil {
@@ -351,20 +363,17 @@ func (q *Quiescer) quiesceService(ctx context.Context, id string, request Quiesc
 	if err != nil {
 		return err
 	}
-	expectedSpec := service.Spec
-	expectedSpec.Labels = make(map[string]string, len(service.Spec.Labels)+1)
-	for key, value := range service.Spec.Labels {
-		expectedSpec.Labels[key] = value
+	patch.SetLabels = map[string]string{label: encoded}
+	expectedSpec, err := dockermanager.ApplyPatch(service.Spec, patch)
+	if err != nil {
+		return err
 	}
-	expectedSpec.Labels[label] = encoded
 	expectedJSON, err := json.Marshal(expectedSpec)
 	if err != nil {
 		return fmt.Errorf("encode service specification before quiesce: %w", err)
 	}
-	if _, err := q.client.ServiceUpdate(ctx, id, service.Version.Index, dockermanager.ServicePatch{
-		SetLabels: map[string]string{label: encoded},
-	}); err != nil {
-		return fmt.Errorf("persist quiesce record for service %s: %w", id, err)
+	if err := q.updateService(ctx, service, patch); err != nil {
+		return fmt.Errorf("quiesce service %s: %w", id, err)
 	}
 	if err := afterQuiesceRecord(ctx, id); err != nil {
 		return err
@@ -380,10 +389,53 @@ func (q *Quiescer) quiesceService(ctx context.Context, id string, request Quiesc
 	if !bytes.Equal(expectedJSON, actualJSON) {
 		return fmt.Errorf("service %s changed after its quiesce record was written", id)
 	}
-	if patch.Replicas == nil && patch.PlacementConstraints == nil {
-		return nil
+	return nil
+}
+
+func (q *Quiescer) updateService(ctx context.Context, service swarm.Service, patch dockermanager.ServicePatch) error {
+	before, err := json.Marshal(service.Spec)
+	if err != nil {
+		return err
 	}
-	return q.applyQuiesceChange(ctx, service, id, patch)
+	planned, err := dockermanager.ApplyPatch(service.Spec, patch)
+	if err != nil {
+		return err
+	}
+	after, err := json.Marshal(planned)
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		_, updateErr := q.client.ServiceUpdate(ctx, service.ID, service.Version.Index, patch)
+		if updateErr == nil {
+			return nil
+		}
+		current, err := q.client.ServiceInspect(ctx, service.ID)
+		if err != nil {
+			return errors.Join(updateErr, err)
+		}
+		actual, err := json.Marshal(current.Spec)
+		if err != nil {
+			return errors.Join(updateErr, err)
+		}
+		if bytes.Equal(actual, after) {
+			return nil
+		}
+		if !bytes.Equal(actual, before) {
+			return fmt.Errorf("service %s changed during quiesce update: %w", service.ID, updateErr)
+		}
+		if !errors.Is(updateErr, dockermanager.ErrServiceVersionConflict) || attempt == 4 {
+			return updateErr
+		}
+		service = current
+		timer := time.NewTimer(100 * time.Millisecond << attempt)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func makeQuiesceChange(service swarm.Service, request QuiesceRequest) (QuiesceRecord, dockermanager.ServicePatch, error) {
@@ -416,33 +468,6 @@ func makeQuiesceChange(service swarm.Service, request QuiesceRequest) (QuiesceRe
 		return record, dockermanager.ServicePatch{PlacementConstraints: &constraints}, nil
 	}
 	return QuiesceRecord{}, dockermanager.ServicePatch{}, fmt.Errorf("service %s has an unsupported mode", service.ID)
-}
-
-func (q *Quiescer) applyQuiesceChange(
-	ctx context.Context,
-	service swarm.Service,
-	id string,
-	patch dockermanager.ServicePatch,
-) error {
-	for attempt := 0; attempt < 5; attempt++ {
-		expected := service.Version.Index + 1
-		patch.SetLabels = map[string]string{QuiesceVersionLabel: EncodeQuiesceVersion(expected)}
-		if _, err := q.client.ServiceUpdate(ctx, id, service.Version.Index, patch); err != nil {
-			return fmt.Errorf("quiesce service %s: %w", id, err)
-		}
-		service, err := q.client.ServiceInspect(ctx, id)
-		if err != nil {
-			return fmt.Errorf("inspect quiesced service %s: %w", id, err)
-		}
-		actual, err := DecodeQuiesceVersion(service.Spec.Labels[QuiesceVersionLabel])
-		if err != nil {
-			return err
-		}
-		if actual == service.Version.Index {
-			return nil
-		}
-	}
-	return fmt.Errorf("service %s version kept changing while quiescing", id)
 }
 
 func (q *Quiescer) waitForServiceTasks(ctx context.Context, serviceID, nodeID string) error {
@@ -514,16 +539,31 @@ func (q *Quiescer) restoreService(ctx context.Context, id string) error {
 	if isBackupService(service) {
 		return fmt.Errorf("refusing to undo quiesce state on swarm-backup service %s", id)
 	}
-	version, versionErr := DecodeQuiesceVersion(service.Spec.Labels[QuiesceVersionLabel])
-	if versionErr != nil || version != service.Version.Index {
-		removeErr := q.removeQuiesceLabels(ctx, service, id, removeLabels)
-		return errors.Join(fmt.Errorf("service %s changed outside quiesce; left its state untouched", id), removeErr)
-	}
 	if len(records) != 1 {
 		return fmt.Errorf("service %s has multiple quiesce records; refusing ambiguous undo", id)
 	}
 	var record QuiesceRecord
 	for _, record = range records {
+	}
+	if record.OriginalSpecHash != "" {
+		hash, err := quiesceSpecHash(service.Spec)
+		if err != nil {
+			return err
+		}
+		if hash == record.OriginalSpecHash {
+			return q.removeQuiesceLabels(ctx, service, id, removeLabels)
+		}
+		if hash != record.QuiescedSpecHash {
+			removeErr := q.removeQuiesceLabels(ctx, service, id, removeLabels)
+			return errors.Join(fmt.Errorf("service %s changed outside quiesce; left its state untouched", id), removeErr)
+		}
+	} else {
+		// Old manager versions recorded a service version instead of spec hashes.
+		version, versionErr := DecodeQuiesceVersion(service.Spec.Labels[QuiesceVersionLabel])
+		if versionErr != nil || version != service.Version.Index {
+			removeErr := q.removeQuiesceLabels(ctx, service, id, removeLabels)
+			return errors.Join(fmt.Errorf("service %s changed outside quiesce; left its state untouched", id), removeErr)
+		}
 	}
 	patch := dockermanager.ServicePatch{RemoveLabels: append(removeLabels, QuiesceVersionLabel)}
 	switch record.Kind {
@@ -558,7 +598,7 @@ func (q *Quiescer) restoreService(ctx context.Context, id string) error {
 	default:
 		return fmt.Errorf("service %s has unknown quiesce record kind %q", id, record.Kind)
 	}
-	if _, err := q.client.ServiceUpdate(ctx, id, service.Version.Index, patch); err != nil {
+	if err := q.updateService(ctx, service, patch); err != nil {
 		return fmt.Errorf("restore service %s after quiesce: %w", id, err)
 	}
 	return nil
@@ -571,7 +611,7 @@ func (q *Quiescer) removeQuiesceLabels(
 	removeLabels []string,
 ) error {
 	removeLabels = append(removeLabels, QuiesceVersionLabel)
-	if _, err := q.client.ServiceUpdate(ctx, id, service.Version.Index,
+	if err := q.updateService(ctx, service,
 		dockermanager.ServicePatch{RemoveLabels: removeLabels}); err != nil {
 		return fmt.Errorf("remove quiesce labels from service %s: %w", id, err)
 	}
