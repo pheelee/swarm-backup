@@ -16,6 +16,11 @@ import (
 )
 
 func Run(component string, args []string) int {
+	if component == "sb" {
+		if code, handled := runHelp(args); handled {
+			return code
+		}
+	}
 	if err := config.LoadEnvironmentFileFromEnv(); err != nil {
 		if _, writeErr := fmt.Fprintf(os.Stderr, "%s: configuration: %s\n", component, err); writeErr != nil {
 			return 1
@@ -103,13 +108,12 @@ func Run(component string, args []string) int {
 		}
 		return 0
 	}
-	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		if _, err := fmt.Fprintf(os.Stdout, "usage: %s [command]\n", component); err != nil {
-			return 1
-		}
-		return 0
+	unknown := ""
+	if len(args) > 0 {
+		unknown = args[0]
 	}
-	if _, err := fmt.Fprintf(os.Stderr, "%s: command implementation is not available yet\n", component); err != nil {
+	if _, err := fmt.Fprintf(os.Stderr, "%s: unknown command or option %q\nRun 'sb --help' for usage.\n",
+		component, unknown); err != nil {
 		return 1
 	}
 	return 2
