@@ -145,6 +145,9 @@ func TestManagerQuiescerAcquiresRenewsAndReleasesLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if services := lease.Services(); len(services) != 1 || services[0] != "service-id" {
+		t.Fatalf("manager lease lost the quiesced service IDs: %v", services)
+	}
 	select {
 	case <-renewed:
 	case <-time.After(time.Second):

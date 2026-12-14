@@ -172,11 +172,25 @@ func TestServiceUpdateRejectsNonQuiesceLabelAndStaleVersion(t *testing.T) {
 		t.Fatal("ServiceUpdate accepted a non-quiesce label")
 	}
 	if _, err := manager.ServiceUpdate(context.Background(), "service-id", 6,
-		ServicePatch{SetLabels: map[string]string{"swarm-backup.quiesce.lease": "state"}}); err == nil {
+		ServicePatch{SetLabels: map[string]string{"swarm-backup.quiesce.lease": "state"}}); !errors.Is(err, ErrServiceVersionConflict) {
 		t.Fatal("ServiceUpdate accepted a stale service version")
 	}
 	if engine.updatedVersion.Index != 0 {
 		t.Fatalf("ServiceUpdate wrote stale service version: %d", engine.updatedVersion.Index)
+	}
+}
+
+func TestServiceUpdateClassifiesSwarmOutOfSequence(t *testing.T) {
+	want := errors.New("rpc error: code = Unknown desc = update out of sequence")
+	engine := &fakeEngine{service: testService(), updateErr: want}
+	manager, err := newClient(engine, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicas := uint64(0)
+	_, err = manager.ServiceUpdate(context.Background(), "service-id", 7, ServicePatch{Replicas: &replicas})
+	if !errors.Is(err, ErrServiceVersionConflict) || !errors.Is(err, want) {
+		t.Fatalf("ServiceUpdate did not preserve and classify the conflict: %v", err)
 	}
 }
 

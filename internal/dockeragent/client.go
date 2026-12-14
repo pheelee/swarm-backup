@@ -42,6 +42,7 @@ type Container struct {
 	ID       string
 	Hostname string
 	State    string
+	Running  bool
 	Labels   map[string]string
 	Mounts   []Mount
 }
@@ -233,6 +234,7 @@ func (c dockerAgent) ContainerInspect(ctx context.Context, id string) (Container
 	result := Container{ID: id, Mounts: fromMounts(value.Mounts)}
 	if base := value.ContainerJSONBase; base != nil && base.State != nil {
 		result.State = string(base.State.Status)
+		result.Running = base.State.Running
 	}
 	if value.Config != nil {
 		result.Hostname = value.Config.Hostname

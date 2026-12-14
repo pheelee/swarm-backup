@@ -126,7 +126,7 @@ Conventions
 - **R14.7** `POST /v1/release {lease, result}` shall restore exactly the saved state whatever `result` is; a failed result only triggers an alert. [U, I]
 - **R14.8** When a lease expires or reaches its maximum, the manager shall restore the services itself and alert. [U, F]
 - **R14.9** When the manager starts, and periodically (default 60 s), a sweep shall restore every service that carries quiesce labels for a lease that is not active, and alert. [U, F]
-- **R14.10** If a service's spec changed outside the manager during a lease (its version or labels no longer match), then on release the manager shall not overwrite the change; it shall remove only its own labels where still present and alert. [U, F]
+- **R14.10** If a service's spec changed outside the manager during a lease (its spec fingerprint or recorded labels no longer match), then on release the manager shall not overwrite the change; it shall remove only its own labels where still present and alert. Service version indexes are used for compare-and-swap writes, not as predictable counters. [U, F]
 - **R14.11** Leases shall be refcounted per service: a service touched by several leases is restored only when the last one ends, and each global-service constraint is removed only by the lease that added it. [U]
 - **R14.12** At most one lease per target shall exist at a time (409 otherwise). A configurable global limit on concurrent leases (default 2) shall apply (429 + `Retry-After`). [U]
 - **R14.13** Repeated calls with the same `request_id` or lease shall be idempotent. [U]

@@ -7,11 +7,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/swarm"
 	"github.com/docker/docker/api/types/system"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/pheelee/swarm-backup/internal/resilience"
 )
+
+var ErrServiceVersionConflict = errors.New("service version conflict")
 
 const (
 	defaultAPITimeout  = 30 * time.Second
@@ -123,10 +126,10 @@ func (c client) ServiceUpdate(
 		return nil, fmt.Errorf("inspect service before update: %w", err)
 	}
 	if service.Version.Index != version {
-		return nil, fmt.Errorf("service %s version changed: got %d, expected %d",
-			id, service.Version.Index, version)
+		return nil, fmt.Errorf("%w: service %s version changed: got %d, expected %d",
+			ErrServiceVersionConflict, id, service.Version.Index, version)
 	}
-	spec, err := applyPatch(service.Spec, patch)
+	spec, err := ApplyPatch(service.Spec, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -143,6 +146,9 @@ func (c client) ServiceUpdate(
 		swarm.ServiceUpdateOptions{},
 	)
 	if err != nil {
+		if errdefs.IsConflict(err) || strings.Contains(err.Error(), "update out of sequence") {
+			err = errors.Join(ErrServiceVersionConflict, err)
+		}
 		return nil, fmt.Errorf("update quiesce service %s: %w", id, err)
 	}
 	return append([]string(nil), response.Warnings...), nil
@@ -189,7 +195,7 @@ func validatePatch(patch ServicePatch) error {
 	return nil
 }
 
-func applyPatch(spec swarm.ServiceSpec, patch ServicePatch) (swarm.ServiceSpec, error) {
+func ApplyPatch(spec swarm.ServiceSpec, patch ServicePatch) (swarm.ServiceSpec, error) {
 	if patch.Replicas != nil {
 		if spec.Mode.Replicated == nil {
 			return swarm.ServiceSpec{}, errors.New("cannot change replica count on a non-replicated service")

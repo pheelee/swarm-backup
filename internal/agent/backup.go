@@ -26,6 +26,7 @@ type Restic interface {
 
 type Lease interface {
 	Context() context.Context
+	Services() []string
 	Err() error
 	Release(context.Context, error) error
 }
@@ -126,9 +127,15 @@ func (r *BackupRunner) runTarget(ctx context.Context, node string, target Target
 		if err != nil {
 			return fmt.Errorf("obtain quiesce lease: %w", err), true
 		}
-		if err := CheckNoLocalVolumeConsumer(ctx, r.Docker, target.Name, r.SelfContainerID); err != nil {
+		if err := WaitForNoActiveLocalVolumeConsumer(
+			lease.Context(), r.Docker, target.Name, r.SelfContainerID, lease.Services(),
+		); err != nil {
+			leaseErr := lease.Err()
+			if leaseErr != nil {
+				err = errors.Join(err, fmt.Errorf("quiesce lease failed: %w", leaseErr))
+			}
 			releaseErr := r.releaseLease(ctx, lease, target, node, err)
-			return errors.Join(err, releaseErr), true
+			return errors.Join(err, releaseErr), leaseErr == nil
 		}
 	}
 	leaseCtx := ctx

@@ -88,6 +88,9 @@ func TestAgentAdapterMapsReadOnlyData(t *testing.T) {
 			}},
 		}},
 		containerInspect: container.InspectResponse{
+			ContainerJSONBase: &container.ContainerJSONBase{
+				State: &container.State{Status: "running", Running: true},
+			},
 			Config: &container.Config{Labels: map[string]string{"app": "database"}},
 		},
 	}
@@ -113,7 +116,7 @@ func TestAgentAdapterMapsReadOnlyData(t *testing.T) {
 		t.Fatalf("ContainerList() = %+v, %v", containers, err)
 	}
 	inspected, err := client.ContainerInspect(context.Background(), "container-1")
-	if err != nil || inspected.Labels["app"] != "database" {
+	if err != nil || inspected.Labels["app"] != "database" || inspected.State != "running" || !inspected.Running {
 		t.Fatalf("ContainerInspect() = %+v, %v", inspected, err)
 	}
 	if raw.deadlinedCalls != 5 {

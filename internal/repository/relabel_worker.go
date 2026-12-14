@@ -153,10 +153,21 @@ func runRelabelWorker(
 		workCtx = lease.Context()
 	}
 
-	result, runErr := executeRelabelWorker(
-		workCtx, cfg, resticClient, docker, selfID, info.Name, workerSourceRoot, nil, nil,
-		options, volume, labels, settings,
-	)
+	result := relabelWorkerResult{Volume: options.Volume}
+	var runErr error
+	if lease != nil {
+		if err := agent.WaitForNoLocalVolumeConsumer(
+			workCtx, docker, options.Volume, selfID, lease.Services(),
+		); err != nil {
+			runErr = fmt.Errorf("%w: relabel volume is in use: %w", ErrRestorePrecondition, err)
+		}
+	}
+	if runErr == nil {
+		result, runErr = executeRelabelWorker(
+			workCtx, cfg, resticClient, docker, selfID, info.Name, workerSourceRoot, nil, nil,
+			options, volume, labels, settings,
+		)
+	}
 	if lease != nil {
 		if lease.Err() != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("relabel quiesce lease failed: %w", lease.Err()))

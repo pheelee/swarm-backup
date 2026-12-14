@@ -284,19 +284,22 @@ Job: `Info`, `VolumeInspect`, `ContainerList`, `ContainerInspect`; additionally 
 
 ### 10.2 Durable state (service labels)
 Per affected service, per lease:
-- `swarm-backup.quiesce.<lease>` = JSON `{"kind":"replicas","prev":3}` or `{"kind":"constraint","added":"node.id!=abc"}` plus `"at"` and `"target"`.
-- `swarm-backup.quiesce.version` = service version index after our update (R14.10).
+- `swarm-backup.quiesce.<lease>` = JSON `{"kind":"replicas","prev":3}` or `{"kind":"constraint","added":"node.id!=abc"}` plus `"at"`, `"target"`, `"original_spec_hash"` and `"quiesced_spec_hash"`.
+- The hashes cover the complete original and intended quiesced service specifications, excluding only the manager's quiesce labels. Swarm version indexes are opaque; the next index must never be predicted as `current + 1`. Each write still uses Docker's version-based compare-and-swap.
+- On a failed write, re-inspect: an exact match to the intended spec confirms completion despite an ambiguous error. Retry version conflicts with bounded backoff only while the full pre-write spec, including quiesce labels, is unchanged.
+- Recovery of legacy records using `swarm-backup.quiesce.version` remains supported. Upgrade only with no active leases; older managers cannot decode the new hash fields.
 
 Leases live **in memory** (id, target, expiry, max, services). After a restart the manager knows no leases, so the sweep restores every labelled service. A running agent then gets `404` on renew and aborts (alert). *Rationale:* restart is rare. Restoring is always safe. Rebuilding leases from labels would add complexity for an edge case.
 
 ### 10.3 Quiesce algorithm
 1. Validate. Per-target mutex. Global semaphore. Idempotency on `request_id`.
 2. Find services whose `TaskTemplate.ContainerSpec.Mounts[]` has `Type=volume && Source==<name>`.
-3. For each: write the label first (`ServiceUpdate` with the version index), then in a second update scale replicated → `0` (only when the refcount goes 0→1; otherwise only the label), or append the constraint for global. Verify in T36 that global tasks on other nodes keep running without restarting.
+3. For each: atomically persist the recovery label and scale replicated → `0`, or append the constraint for global, in one version-checked `ServiceUpdate` (only when the refcount goes 0→1). Never issue a label-only update first: an intermediate Swarm reconciliation can race the subsequent scale-down. Verify in T36 that global tasks on other nodes keep running without restarting.
 4. Wait until every task of those services *on `node_id`* (any task, for replicated) has a terminal state and `DesiredState != running`. Poll with backoff until the timeout. On timeout → undo (§10.4) and return `504`.
+5. Before stop-consistent backup, the agent waits at most 30 seconds for the leased services' node-local task containers to stop. Retained containers are accepted only when inspection confirms `exited`, not running, and matching task and leased service IDs. Quiesced restore (unless forced) and quiesced relabel still require those containers to disappear, because even stopped containers can prevent volume removal. Both waits use the renewing lease's context, refuse consumers outside the returned service IDs, and never remove containers or volumes themselves.
 
 ### 10.4 Undo (release / expiry / sweep)
-For each service carrying `swarm-backup.quiesce.<lease>`: re-inspect. If the label is gone → the spec was replaced (redeploy) → alert, done. Otherwise remove our label. Replicated: if no other `quiesce.*` label remains and replicas are still `0` → set `prev`. Global: remove exactly the `added` constraint string if present. Retry transient errors with backoff (bounded, then alert and leave it to the sweep).
+For each service carrying `swarm-backup.quiesce.<lease>`: re-inspect. If the label is gone → the spec was replaced (redeploy) → alert, done. If the spec matches the original hash, the scale-down never took effect; only remove our label. If it matches neither hash, preserve the external changes, remove only our labels and alert. Otherwise undo the recorded change. Replicated: if no other `quiesce.*` label remains and replicas are still `0` → set `prev`. Global: remove exactly the `added` constraint string if present. Retry transient errors with backoff (bounded, then alert and leave it to the sweep).
 
 ### 10.5 Choice: scale to 0 for replicated services
 Scale-to-0 is chosen over a temporary constraint for replicated services. A constraint excluding one node would just reschedule the replicas onto another node, which, with node-local data, starts the service with an empty or wrong volume. Scale-to-0 really stops it, and the undo is a single integer. Global services can't be scaled, so they get the per-node constraint.
@@ -347,14 +350,14 @@ Scale-to-0 is chosen over a temporary constraint for replicated services. A cons
 - Make the local nested-Swarm harness require an explicitly selected Unix Docker socket and confirmed daemon ID, refuse a host daemon participating in Swarm, and use uniquely labelled disposable containers and an internal network. Nested Docker daemons must listen only on container-local Unix sockets; do not mount a host Docker socket or other host path into them. Never point the harness at production. Dind containers require `--privileged`, so use only a trusted local test daemon and pinned trusted images.
 - The integration-only image may inject a relabel failure immediately after volume removal, pause a backup after snapshot creation, or pause a manager after persisting a quiesce record. These hooks use markers in the disposable node or container and are absent from production binaries.
 - Exercise recovery runbooks in a separate disposable Swarm. For total-loss recovery, stop an S3 service, copy its data outside the nodes, remove the test Swarm and its target and S3 volumes, then rebuild the Swarm and recover S3 and the target from that independent copy.
-- After writing a quiesce record, the manager must confirm the complete service
-  specification still matches the recorded pre-change state before scaling or
-  changing constraints. A concurrent redeploy fails closed and triggers rollback.
+- After committing the quiesce record and service change, the manager must confirm
+  the complete specification still matches the intended quiesced state before
+  accepting the lease. A concurrent redeploy fails closed and triggers rollback.
 - The SSH endpoint integration test installs a pinned OpenSSH package into the
   disposable manager using packages fetched by a separate unprivileged helper.
   Its test SSH server listens only on that node's loopback interface.
 - **Cross-arch:** run CI on amd64 and check that arm64 image variants contain arm64 ELF binaries. Check cross-arch restore manually once per release on a mixed cluster with the same manifest comparer (R21.3).
-- **Failure injection:** kill the agent task during a lease, kill the manager container between label write and scale-down, `docker stack deploy` the consumer during a lease, stop the manager service before a `stop` run.
+- **Failure injection:** kill the agent task during a lease, kill the manager container after the durable quiesce commit, `docker stack deploy` the consumer during a lease, stop the manager service before a `stop` run.
 
 ## 15. Implementation constraints
 - Support named local volumes only in v1; use labels for per-target settings.
