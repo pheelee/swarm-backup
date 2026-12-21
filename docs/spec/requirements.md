@@ -168,6 +168,56 @@ Conventions
 - **R19.3** Release artifacts shall include static `sb` binaries for linux/amd64 and linux/arm64. [M: CI]
 - **R19.4** Unit tests shall run on amd64 in CI. Integration tests shall run on an isolated amd64 test daemon before release, outside GitHub Actions. CI shall check that each image's arm64 variant contains arm64 ELF binaries for `sb`/`sb-manager` and restic. [M: CI and isolated test]
 
+## R22 Web UI
+
+- **R22.1** The system shall provide a separate read/write UI service named `swarm-backup-ui` as a Swarm service. v1 shall be a server-rendered or SPA frontend served by a Go backend; it shall use no application database and shall persist no repository, snapshot, target, node, session, or audit data. [M, U]
+- **R22.2** The UI shall be accessed behind an external HTTPS reverse proxy and shall reject requests without a valid authenticated OIDC session. It shall support standards-compliant OIDC authorization-code discovery, exact issuer/client/redirect configuration, secure state and nonce validation, `HttpOnly`/`Secure`/`SameSite=Lax` session cookies, and logout. A session shall expire when the provider-issued session or token lifetime expires; no persistent or remember-me session shall be provided. [U]
+- **R22.3** The UI shall read a configured OIDC named-role claim and map exact configured role values to `Viewer`, `Operator`, and `Admin`. A user shall receive no UI role if no configured role value matches. Role matching shall be exact and case-sensitive. Claims shall be evaluated at session start only. [U]
+- **R22.4** `Viewer` shall have read-only access. `Operator` shall be allowed to run backup-now, restore, relabel, and quiesce actions. `Admin` shall additionally be allowed to forget a target, prune now, and release an existing quiesce lease. No role shall permit an action outside this matrix. [U]
+- **R22.5** Before a write action, the UI shall display the full existing CLI preflight/result applicable to that action, including target, node, snapshot, confirmation-impact summary, and every refusal or precondition. A write request shall proceed only after a modal checkbox acknowledgment and the server's independent role/preflight verification. [U, I]
+- **R22.6** The UI shall execute every write through the existing `sb` Swarm-mode CLI/job implementation, not by directly mutating Docker or repository state. It shall not accept arbitrary CLI arguments or repository URLs. [U, I]
+- **R22.7** The UI backend shall use the existing repository password and S3 credentials exposed to Swarm components. [M]
+- **R22.8** The UI shall send no automatic repository polling or background refresh. Each view shall refresh only by explicit user action, and shall display the UTC time of the last successful refresh and a stale-cache indicator for unavailable or expired cached data. [U]
+- **R22.9** The UI shall expose the following read-only API resources and exact routes:
+  - `GET /api/v1/status` — repository, target, stale, duplicate, last-data-check and refresh status.
+  - `GET /api/v1/targets` — target summary list.
+  - `GET /api/v1/targets/{target}` — target detail.
+  - `GET /api/v1/targets/{target}/snapshots` — snapshot timeline.
+  - `GET /api/v1/snapshots/{id}` — snapshot detail.
+  - `GET /api/v1/nodes` — node list and health.
+  - `GET /api/v1/nodes/{node}` — node detail.
+  - `GET /api/v1/repository` — repository summary.
+  - `GET /api/v1/repository/check` — latest rotating-data-check status.
+  - `POST /api/v1/actions/backup/preflight` — backup-now preflight.
+  - `POST /api/v1/actions/backup` — execute backup now.
+  - `POST /api/v1/actions/restore/preflight` — restore preflight.
+  - `POST /api/v1/actions/restore` — execute restore.
+  - `POST /api/v1/actions/relabel/preflight` — relabel preflight.
+  - `POST /api/v1/actions/relabel` — execute relabel.
+  - `POST /api/v1/actions/forget/preflight` — forget-target preflight.
+  - `POST /api/v1/actions/forget` — execute forget target.
+  - `POST /api/v1/actions/prune/preflight` — prune-now preflight.
+  - `POST /api/v1/actions/prune` — execute prune.
+  - `POST /api/v1/actions/quiesce/preflight` — quiesce preflight.
+  - `POST /api/v1/actions/quiesce` — execute quiesce.
+  - `POST /api/v1/actions/release/preflight` — release preflight.
+  - `POST /api/v1/actions/release` — execute release.
+  [U, I]
+- **R22.10** API responses shall use JSON, UTC ISO 8601 timestamps, stable machine-readable status/error codes, and no raw secret values. `GET` requests shall require at least `Viewer`, `POST` preflight/action requests shall require the role in R22.4, and an unauthorized request shall return `403` without disclosing resources or action details. [U]
+- **R22.11** API read failures shall return a redacted `502` or `503` as appropriate and shall preserve no repository data beyond a bounded in-memory cache. Explicit refresh shall replace or invalidate the relevant cached view. [U]
+- **R22.12** Write responses shall report preflight refusal, running, completed, failed, or cancelled; transient failures may be offered for retry, but no automatic retry shall occur without a separate user request. UI write responses shall include run/job IDs and redacted result detail when available. [U, I]
+- **R22.13** Every write request and write result shall be emitted as structured application logs containing OIDC subject, authenticated role, action, target where applicable, node where applicable, snapshot ID where applicable, run/job ID where applicable, and result/error class. No secret value or delivery URL shall be logged. [U]
+- **R22.14** The UI shall show:
+  - Repository status, stale-target count, duplicate-target count, target count, snapshot count, repository size, latest successful backup, and latest rotating data-check result.
+  - Target summaries and details: target, latest backup, node, size, snapshot count, consistency, retention, stale/duplicate state, and active or inactive copy status.
+  - Snapshot timelines per target and global filters; detail shall include ID, UTC time, node, kind, size, volume creation time, tags, and retention-marker status.
+  - Node summaries and details: node identity, last heartbeat/agent run, Docker health if known, active target count, inactive target count, and recent failure state.
+  - Full preflight and result details for every write action.
+  [U, I]
+- **R22.15** A write action modal shall display the target/node/snapshot impact and require an explicit checkbox acknowledgment before submission. Destructive actions (`forget`, `prune`, `release`) shall show a prominent warning and the modal may add no additional confirmation field. [U]
+- **R22.16** Read operations shall use the existing restic/S3 timeout and lock behavior. The UI shall not expose arbitrary restic commands or arguments, repository locations, credentials, or raw environment values. [U]
+- **R22.17** The UI service shall use a read-only root filesystem, drop Linux capabilities, run as a non-root UID, and have no host Docker socket mount. It may run `sb` Swarm mode only through an explicitly mounted and protected Docker endpoint or established operator execution mechanism. [M]
+
 ## R20 Deployment and documentation
 
 - **R20.1** `backup-stack.yml` shall define the agent (global), prune service, manager, overlay network(s), external secrets and configs, with every placeholder documented. [M]

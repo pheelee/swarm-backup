@@ -190,6 +190,7 @@ isolated test environment and its limitations.
 - [Requirements and acceptance criteria](docs/spec/requirements.md)
 - [Architecture, security model, and failure handling](docs/spec/design.md)
 - [Implementation and verification checklist](docs/spec/tasks.md)
+- [Web UI requirements and design](docs/spec/requirements.md)
 - [Recovery runbook validation notes](docs/runbook-validation.md)
 - [Report a bug or request help](https://github.com/pheelee/swarm-backup/issues)
 
