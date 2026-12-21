@@ -18,7 +18,9 @@ RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -ldflags="-s -w" -o /out/sb ./cmd/sb && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-      go build -trimpath -ldflags="-s -w" -o /out/sb-manager ./cmd/sb-manager
+      go build -trimpath -ldflags="-s -w" -o /out/sb-manager ./cmd/sb-manager && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -ldflags="-s -w" -o /out/sb-ui ./cmd/sb-ui
 
 RUN mkdir -p /out/certs /out/zoneinfo && \
     cp /etc/ssl/certs/ca-certificates.crt /out/certs/ca-certificates.crt && \
@@ -53,6 +55,15 @@ COPY --from=build /out/sb-manager /usr/local/bin/sb-manager
 COPY --from=build /out/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/zoneinfo /usr/share/zoneinfo
 ENTRYPOINT ["/usr/local/bin/sb-manager"]
+
+FROM scratch AS swarm-backup-ui
+COPY --from=build /out/sb-ui /usr/local/bin/sb-ui
+COPY --from=build /out/sb /usr/local/bin/sb
+COPY --from=build /out/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY web /opt/swarm-backup-ui
+ENV PATH=/usr/local/bin
+USER 65532
+ENTRYPOINT ["/usr/local/bin/sb-ui"]
 
 FROM build AS integration-build
 RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \

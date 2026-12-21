@@ -14,6 +14,7 @@ build:
 	mkdir -p $(BUILD_DIR)
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BUILD_DIR)/sb ./cmd/sb
 	CGO_ENABLED=0 $(GO) build -trimpath -o $(BUILD_DIR)/sb-manager ./cmd/sb-manager
+	CGO_ENABLED=0 $(GO) build -trimpath -o $(BUILD_DIR)/sb-ui ./cmd/sb-ui
 
 integration:
 	$(GO) test -count=1 -timeout=60m -tags=integration ./...

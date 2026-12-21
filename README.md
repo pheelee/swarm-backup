@@ -167,6 +167,10 @@ or `status`) uses a local restic binary and operator-supplied credentials; it
 does not provide direct backup or restore. See the [requirements](docs/spec/requirements.md)
 for command behavior and acceptance criteria.
 
+## Web UI
+
+The optional `swarm-backup-ui` service provides OIDC-authenticated read and action views. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`. Deploy it behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses existing Swarm repository and S3 secrets and supports only the named roles and preflight-confirmation flows documented in the [UI specification](docs/spec/requirements.md#r22-web-ui).
+
 ## Safety and limitations
 
 - Docker socket access is privileged. A read-only socket bind still grants

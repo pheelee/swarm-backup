@@ -43,6 +43,10 @@ jobs:
             target: swarm-backup-manager
           - arch: arm64
             target: swarm-backup-manager
+          - arch: amd64
+            target: swarm-backup-ui
+          - arch: arm64
+            target: swarm-backup-ui
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,8 +70,10 @@ jobs:
           set -eu
           if [ "${IMAGE_TARGET}" = "swarm-backup" ]; then
             binaries="out/usr/local/bin/sb out/usr/local/bin/restic"
-          else
+          elif [ "${IMAGE_TARGET}" = "swarm-backup-manager" ]; then
             binaries="out/usr/local/bin/sb-manager"
+          else
+            binaries="out/usr/local/bin/sb-ui out/usr/local/bin/sb"
           fi
           for binary in ${binaries}; do
             machine="$(readelf -h "${binary}" | sed -n 's/.*Machine: *//p')"
@@ -125,6 +131,15 @@ jobs:
             type=ref,event=branch
             type=ref,event=tag
             type=sha
+      - name: Generate UI image tags
+        id: ui-meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}-ui
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha
       - name: Publish backup image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -143,6 +158,15 @@ jobs:
           push: true
           tags: ${{ steps.manager-meta.outputs.tags }}
           labels: ${{ steps.manager-meta.outputs.labels }}
+      - name: Publish UI image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: swarm-backup-ui
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.ui-meta.outputs.tags }}
+          labels: ${{ steps.ui-meta.outputs.labels }}
 
   release:
     if: github.ref_type == 'tag'
