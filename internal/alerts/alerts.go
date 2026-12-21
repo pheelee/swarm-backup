@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -141,11 +140,8 @@ func (c *Client) Notify(ctx context.Context, alert Alert) error {
 }
 
 func Format(alert Alert) (string, error) {
-	switch alert.Event {
-	case BackupFailed, StopTargetSkipped, TargetSkippedInvalid, PruneFailed, CheckFailed,
-		RestoreFailed, QuiesceFailed, QuiesceUndoFailed, RecoverySweepFailed,
-		TargetStale, TargetDuplicate:
-	default:
+	heading, ok := alertHeading(alert.Event)
+	if !ok {
 		return "", fmt.Errorf("unsupported failure alert event %q", alert.Event)
 	}
 	if alert.ErrorClass != "" && alert.ErrorClass != failure.Transient && alert.ErrorClass != failure.Permanent {
@@ -154,46 +150,67 @@ func Format(alert Alert) (string, error) {
 	if alert.ErrorClass == "" {
 		return "", errors.New("alert error class is required")
 	}
-	fields := []struct {
-		key   string
-		value string
-	}{
-		{key: "event", value: string(alert.Event)},
-	}
-	if alert.Target != "" {
-		fields = append(fields, struct {
-			key   string
-			value string
-		}{key: "target", value: alert.Target})
-	}
-	if alert.Node != "" {
-		fields = append(fields, struct {
-			key   string
-			value string
-		}{key: "node", value: alert.Node})
-	}
-	if alert.ErrorClass != "" {
-		fields = append(fields, struct {
-			key   string
-			value string
-		}{key: "error_class", value: string(alert.ErrorClass)})
-	}
-	if alert.Message != "" {
-		fields = append(fields, struct {
-			key   string
-			value string
-		}{key: "error", value: alert.Message})
-	}
+
 	var result strings.Builder
-	for i, field := range fields {
-		if i > 0 {
-			result.WriteByte(' ')
+	result.WriteString(heading)
+	multiTargetBackup := alert.Event == BackupFailed && alert.Target == "multiple" && alert.Message != ""
+	if multiTargetBackup {
+		if alert.Node != "" {
+			fmt.Fprintf(&result, "\n🖥️ Node: %s", alertLine(alert.Node))
 		}
-		result.WriteString(field.key)
-		result.WriteByte('=')
-		result.WriteString(strconv.Quote(field.value))
+	} else {
+		if alert.Target != "" {
+			fmt.Fprintf(&result, "\n📦 Target: %s", alertLine(alert.Target))
+		}
+		if alert.Node != "" {
+			fmt.Fprintf(&result, "\n🖥️ Node: %s", alertLine(alert.Node))
+		}
+	}
+	fmt.Fprintf(&result, "\n⚠️ Error class: %s", alert.ErrorClass)
+	if multiTargetBackup {
+		result.WriteString("\n📋 Failed targets:")
+		for _, item := range strings.Split(alert.Message, "\n") {
+			if item = alertLine(item); item != "" {
+				fmt.Fprintf(&result, "\n• %s", item)
+			}
+		}
+	} else if alert.Message != "" {
+		fmt.Fprintf(&result, "\n💬 Details: %s", alertLine(alert.Message))
 	}
 	return result.String(), nil
+}
+
+func alertHeading(event Event) (string, bool) {
+	switch event {
+	case BackupFailed:
+		return "🚨 Backup failed", true
+	case StopTargetSkipped:
+		return "⏭️ Backup skipped (stop consistency)", true
+	case TargetSkippedInvalid:
+		return "⚠️ Invalid target skipped", true
+	case PruneFailed:
+		return "🧹 Prune failed", true
+	case CheckFailed:
+		return "🔍 Repository check failed", true
+	case RestoreFailed:
+		return "♻️ Restore failed", true
+	case QuiesceFailed:
+		return "⏸️ Service quiesce failed", true
+	case QuiesceUndoFailed:
+		return "🔄 Service resume failed", true
+	case RecoverySweepFailed:
+		return "🛠️ Recovery sweep failed", true
+	case TargetStale:
+		return "⏳ Backup is stale", true
+	case TargetDuplicate:
+		return "⚠️ Duplicate active copies detected", true
+	default:
+		return "", false
+	}
+}
+
+func alertLine(value string) string {
+	return strings.Join(strings.Fields(value), " ")
 }
 
 func isTransientDeliveryError(err error) bool {

@@ -98,9 +98,10 @@ Conventions
 
 ## R11 Alerts
 
-- **R11.1** The system shall send a Shoutrrr notification on every failed backup, skipped `stop` target, prune, check, restore, quiesce undo, or recovery-sweep action, including target, node and error class. [U, I]
+- **R11.1** The system shall send a Shoutrrr notification for every failed backup, skipped `stop` target, invalid target, prune, check, restore, quiesce, quiesce undo, or recovery-sweep action, and for every stale target or duplicate active copy. Include target, node and error class when available. [U, I]
 - **R11.2** The system shall send no Shoutrrr notification on success. [U]
 - **R11.4** Every component shall retry alert delivery with a bound; a failed alert delivery shall be logged and shall not fail the run. [U]
+- **R11.5** Each Shoutrrr notification body shall be concise, human-readable plain text rather than a structured `key=value` or logfmt line. Begin with an event-appropriate emoji and plain-language summary. Present available target, node, error class and error detail with readable labels. A backup run with multiple failed targets shall send one notification listing every failed target and its error. Do not rely on Markdown rendering. Existing secret-redaction and delivery behavior requirements continue to apply. [U, I]
 
 ## R12 Secrets
 

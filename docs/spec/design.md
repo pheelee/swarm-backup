@@ -184,7 +184,7 @@ One run (`run_id` = ULID):
    3. Exec restic (§5), parse the JSON summary.
    4. Inspect the volume and source filesystem identity again. Missing volume, different `CreatedAt` or changed/mismatched source identity → `restic forget <new id>` (single snapshot, no prune), fail (R4.5).
    5. For `stop` mode, `POST /v1/release {result}` always (deferred, with its own timeout).
-5. Shoutrrr on failures (one message per run, listing every failed target).
+5. Shoutrrr on failures (one message per run, listing every failed target). Alert bodies are concise, human-readable plain text, not logfmt: an event-appropriate emoji and plain-language summary first, followed by readable labeled details when available. Multi-target backup failures are shown as one bullet per failed target. Use plain text that does not depend on Markdown rendering; redact secrets as for all other alert content (R11).
 
 Why "active copy": after a service moves from node A to node B, both nodes hold a volume with the same name and labels. Only B's copy is in use, so only B backs it up, and the history stays continuous and correct without any manual cleanup. The trade-off: a target whose service is scaled to 0 everywhere is not backed up and goes stale (alert after `SB_STALE_AFTER`). Use `sb backup now --include-inactive` before a planned long stop.
 

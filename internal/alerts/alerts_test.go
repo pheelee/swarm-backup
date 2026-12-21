@@ -47,15 +47,53 @@ func TestNotifySendsEveryFailureEvent(t *testing.T) {
 	if got := requests.Load(); got != int32(len(events)) {
 		t.Fatalf("sent %d requests, want %d", got, len(events))
 	}
+	headings := []string{
+		"🚨 Backup failed",
+		"⏭️ Backup skipped (stop consistency)",
+		"⚠️ Invalid target skipped",
+		"🧹 Prune failed",
+		"🔍 Repository check failed",
+		"♻️ Restore failed",
+		"⏸️ Service quiesce failed",
+		"🔄 Service resume failed",
+		"🛠️ Recovery sweep failed",
+		"⏳ Backup is stale",
+		"⚠️ Duplicate active copies detected",
+	}
 	for i, event := range events {
 		for _, field := range []string{
-			`event="` + string(event) + `"`, `target="volume:db"`, `node="worker-1"`,
-			`error_class="transient"`, `error="operation timed out"`,
+			headings[i], "📦 Target: volume:db", "🖥️ Node: worker-1",
+			"⚠️ Error class: transient", "💬 Details: operation timed out",
 		} {
 			if !strings.Contains(messages[i], field) {
 				t.Errorf("event %q message %q does not contain %q", event, messages[i], field)
 			}
 		}
+		for _, structuredField := range []string{"event=", "target=", "node=", "error_class=", "error="} {
+			if strings.Contains(messages[i], structuredField) {
+				t.Errorf("event %q message contains structured field %q: %q", event, structuredField, messages[i])
+			}
+		}
+	}
+}
+
+func TestFormatAggregatedBackupFailures(t *testing.T) {
+	message, err := Format(Alert{
+		Event: BackupFailed, Target: "multiple", Node: "worker-1",
+		ErrorClass: failure.Transient,
+		Message:    "volume:db — connection timed out\nvolume:uploads — permission denied",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "🚨 Backup failed\n" +
+		"🖥️ Node: worker-1\n" +
+		"⚠️ Error class: transient\n" +
+		"📋 Failed targets:\n" +
+		"• volume:db — connection timed out\n" +
+		"• volume:uploads — permission denied"
+	if message != want {
+		t.Fatalf("Format() = %q, want %q", message, want)
 	}
 }
 

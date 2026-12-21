@@ -322,14 +322,18 @@ func (r *BackupRunner) notifyFailures(ctx context.Context, failures []TargetFail
 		if failure.Classify(item.Err) == failure.Transient {
 			errorClass = failure.Transient
 		}
-		messages = append(messages, fmt.Sprintf("%s: %v", item.Target, item.Err))
+		messages = append(messages, fmt.Sprintf("%s — %v", item.Target, item.Err))
+	}
+	message := strings.Join(messages, "\n")
+	if target != "multiple" && len(messages) == 1 {
+		message = strings.TrimPrefix(messages[0], target+" — ")
 	}
 	return r.notify(ctx, alerts.Alert{
 		Event:      alerts.BackupFailed,
 		Target:     target,
 		Node:       node,
 		ErrorClass: errorClass,
-		Message:    strings.Join(messages, "; "),
+		Message:    message,
 	})
 }
 

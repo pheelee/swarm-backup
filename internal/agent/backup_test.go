@@ -239,6 +239,11 @@ func TestBackupContinuesAfterTargetFailure(t *testing.T) {
 	if len(alertSink.alerts) != 1 || alertSink.alerts[0].Event != alerts.BackupFailed {
 		t.Fatalf("unexpected aggregated backup alert: %+v", alertSink.alerts)
 	}
+	alert := alertSink.alerts[0]
+	if alert.Target != "multiple" || alert.Node != "worker-a" || alert.ErrorClass != failure.Transient ||
+		alert.Message != "volume:db-a — restic backup failed: S3 unavailable\nvolume:db-b — restic backup failed: S3 unavailable" {
+		t.Fatalf("unexpected aggregated backup alert details: %+v", alert)
+	}
 }
 
 func TestBackupRefusesUnverifiedSourceBeforeRestic(t *testing.T) {
