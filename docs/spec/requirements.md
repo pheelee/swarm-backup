@@ -166,7 +166,8 @@ Conventions
 - **R19.1** Images shall be built for `linux/amd64` and `linux/arm64` and pushed to ghcr.io by GitHub Actions running on amd64 only. arm64 binaries are produced by Go cross-compilation (`GOARCH=arm64`), without QEMU. [M: CI]
 - **R19.2** All versions (Go, restic, base images, actions, test images) shall be pinned in a form Renovate can update (digests or exact versions with Renovate annotations). [M]
 - **R19.3** Release artifacts shall include static `sb` binaries for linux/amd64 and linux/arm64. [M: CI]
-- **R19.4** Unit tests shall run on amd64 in CI. Integration tests shall run on an isolated amd64 test daemon before release, outside GitHub Actions. CI shall check that each image's arm64 variant contains arm64 ELF binaries for `sb`/`sb-manager` and restic. [M: CI and isolated test]
+- **R19.4** Unit tests shall run on amd64 in CI. Integration tests shall run on an isolated amd64 test daemon before release, outside GitHub Actions. CI shall check that each built image's arm64 variant contains arm64 ELF binaries for `sb`/`sb-manager` and restic. [M: CI and isolated test]
+- **R19.5** CI shall build and publish images only for project version-tag pushes or after a PR carrying the `build-preview` label is merged into `main`. The merged PR shall publish both image targets with a `sha-<short-hash>` tag. Ordinary PR activity and untagged pushes to `main` shall not run image builds or publish images. [M: CI]
 
 ## R20 Deployment and documentation
 

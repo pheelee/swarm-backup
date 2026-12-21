@@ -89,7 +89,10 @@ created by its own run. The full suite is run manually outside GitHub Actions.
 4. Choose pinned, multi-architecture images and set deployment variables.
    `SB_DOCKER_SOCKET_GID` must match the Docker socket group ID on managers.
    `SB_HOST_VOLUME_ROOT` must be the common host path prepared in step 1.
-   CI publishes images for `main` and version tags; prefer a verified digest
+   CI publishes multi-architecture images for version tags and for merged PRs
+   carrying the `build-preview` label. Preview images use the tag
+   `sha-<hash>`; regular `main` pushes and unlabeled PRs do not
+   build or publish images. Prefer a verified release digest
    for deployment.
 
    ```sh
