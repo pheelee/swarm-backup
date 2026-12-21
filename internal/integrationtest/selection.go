@@ -10,7 +10,7 @@ import (
 const (
 	dindImage        = "docker:29.10.2-dind"
 	rustfsImage      = "rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
-	curlImage        = "curlimages/curl:8.12.1"
+	curlImage        = "curlimages/curl:8.24.0"
 	testJobImage     = "swarm-backup:integration"
 	testRuntimeImage = "swarm-backup:integration-runtime"
 	testManagerImage = "swarm-backup:integration-manager"
