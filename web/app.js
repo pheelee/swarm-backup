@@ -5,6 +5,8 @@ const icons = {
   volumes: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/>',
   snapshots: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2M4.5 5.5 2 5m0 0v3"/>',
   nodes: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>',
+  repository: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5v-12Z"/><path d="M4 6h13M8 10h8m-8 4h8"/>',
+  check: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9A7 7 0 0 1 17 6l3 6M4 12l3 6a7 7 0 0 0 11.5-3"/>',
   theme: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
@@ -23,6 +25,14 @@ const formatUTC = value => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? 'unknown time' : `${date.toLocaleString(undefined, {timeZone:'UTC'})} UTC`;
 };
+const formatBytes = value => {
+  if (!Number.isFinite(Number(value)) || Number(value) < 0) return '—';
+  const size = Number(value);
+  if (size === 0) return '0 B';
+  const units = ['B','KB','MB','GB','TB','PB'];
+  const index = Math.min(Math.floor(Math.log(size) / Math.log(1024)), units.length - 1);
+  return `${(size / (1024 ** index)).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+};
 const content = document.querySelector('#content');
 const previewNotice = document.querySelector('#preview-notice');
 const themeSelect = document.querySelector('#theme-select');
@@ -37,9 +47,11 @@ const labels = {
   dashboard: ['DASHBOARD', 'Overview', 'A clear view of your backups, all in one place.'],
   targets: ['REPOSITORY', 'Volumes', 'Browse the volumes in your backup repository.'],
   volume: ['VOLUME', 'Volume', 'Review this volume’s retention policy and backup history.'],
+  repository: ['REPOSITORY', 'Repository health', 'Review repository status and its latest data-check information.'],
   nodes: ['INFRASTRUCTURE', 'Nodes', 'See the nodes associated with your backups.'],
 };
 let currentView = 'dashboard';
+let currentUserRole = '';
 let selectedVolume = '';
 let selectedSnapshot = '';
 let volumeSnapshots = null;
@@ -100,6 +112,10 @@ function targetTable(targets) {
     return `<tr><td><span class="primary-cell"><span class="resource-icon">${svg('volumes')}</span>${name}</span></td><td>${display(item.node)}</td><td>${formatTime(item.last_backup)}</td><td>${display(item.retention)}</td><td>${badge(status)}</td></tr>`;
   }), 'No volumes found.');
 }
+function volumeList(targets) {
+  const search = `<div class="volume-toolbar"><label class="table-search"><span class="sr-only">Search volumes</span><input id="volume-search" type="search" placeholder="Filter volumes…" autocomplete="off"></label><span id="volume-count">${targets?.length ?? 0} volumes</span></div>`;
+  return panel('All volumes', 'Select a volume to review its policy and backup timeline.', `${search}<div id="volume-table">${targetTable(targets)}</div>`);
+}
 function retentionLabels(item) {
   if (!Array.isArray(item.retention_reasons)) return '<span class="badge neutral">Not evaluated</span>';
   const labels = [];
@@ -137,14 +153,33 @@ function nodeTable(nodes) {
   if (nodes === null) return '<div class="empty">Node details are not available in this response.</div>';
   return table(['Node', 'Status', 'Volumes', 'Last heartbeat'], nodes.map(item => `<tr><td><span class="primary-cell"><span class="resource-icon">${svg('nodes')}</span>${display(item.node)}</span></td><td>${badge(item.status || item.docker_health)}</td><td>${display(item.targets ?? item.active_targets)}</td><td>${formatTime(item.last_heartbeat)}</td></tr>`), 'No nodes found.');
 }
-function dashboard(status, targets) {
+function dashboard(status, targets, repository, check) {
   const data = status?.data || {};
   const allTargets = items(targets?.data, 'targets');
+  const checkData = check?.data || {};
+  const repoData = repository?.data || {};
   const stale = data.stale;
-  return `<div class="metrics">${metric('volumes','Volumes', data.targets ?? allTargets?.length, 'Backup targets')}${metric('snapshots','Snapshots', data.snapshot_count, 'Available snapshots')}${metric('alert','Needs attention', stale, stale === 0 ? 'No stale targets' : 'Stale targets')}${metric('nodes','Duplicates', data.duplicates, 'Detected active copies')}</div>${panel('Volumes', 'A look at your backup targets.', targetTable(allTargets), '<button class="link-button" type="button" data-navigate="targets">View all →</button>')}`;
+  const size = data.repository_size_bytes ?? repoData.size_bytes;
+  return `<div class="metrics">${metric('volumes','Volumes', data.targets ?? allTargets?.length, 'Backup targets')}${metric('snapshots','Snapshots', data.snapshot_count, 'Available snapshots')}${metric('repository','Repository size', formatBytes(size), repoData.id ? `ID ${repoData.id}` : 'Used by swarm-backup')}${metric('alert','Stale volumes', stale, stale === 0 ? 'No stale targets' : 'Needs attention')}${metric('nodes','Duplicates', data.duplicates, 'Detected active copies')}${metric('check','Data check', checkData.status || 'unknown', checkData.last_check ? `Last ${formatTime(checkData.last_check)}` : 'No check history available')}</div>${volumeList(allTargets)}`;
 }
 function renderVolumeTimeline() {
-  return `<button type="button" class="back-link" data-navigate="targets">← All volumes</button>${retentionPolicy(volumeRetention)}${panel('Backup timeline', 'When backups were taken and their retention reasons.', snapshotTimeline(volumeSnapshots))}`;
+  return `<button type="button" class="back-link" data-navigate="targets">← All volumes</button>${retentionPolicy(volumeRetention)}${panel('Backup timeline', 'When backups were taken and their retention reasons.', snapshotTimeline(volumeSnapshots))}${actionPanel([{name:'backup',label:'Backup now',role:'Operator'},{name:'relabel',label:'Relabel volume',role:'Operator'},{name:'forget',label:'Forget target',role:'Admin'},{name:'quiesce',label:'Quiesce service',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
+}
+function actionPanel(actions) {
+  const controls = actions.filter(action => currentUserRole === 'Admin' || (currentUserRole === 'Operator' && action.role === 'Operator')).map(action => `<button type="button" data-action="${escapeHTML(action.name)}" disabled title="Write actions are not enabled in the read-only backend">${escapeHTML(action.label)}</button>`).join('');
+  const access = currentUserRole === 'Viewer' ? '<p class="empty-note">Your Viewer role is read-only.</p>' : '';
+  const selected = selectedSnapshot ? `Selected restore point: ${escapeHTML(selectedSnapshot)}` : 'Select a snapshot to prepare a restore preflight.';
+  const preflight = `<div class="action-state"><span class="action-state-label">PREFLIGHT</span><strong>Not run</strong><p>${selected}</p><small>Write-action preflight becomes available with the action backend.</small></div>`;
+  const result = `<div class="action-state"><span class="action-state-label">LATEST RESULT</span><strong>No UI operation run</strong><p>Job status and redacted results will appear here when write actions are enabled.</p></div>`;
+  return panel('Operations', 'Preflight and action results', `${access}<div class="action-buttons">${controls}</div><div class="action-feedback">${preflight}${result}</div>`);
+}
+function repositoryView(repository, check, status) {
+  const repo = repository?.data || {};
+  const health = check?.data || {};
+  const summary = status?.data || {};
+  const healthCard = `<div class="health-state"><span class="health-dot unknown"></span><div><strong>Integrity-check history ${escapeHTML(health.status || 'unknown')}</strong><p>${escapeHTML(health.detail || 'No durable check history is available.')}</p></div></div>`;
+  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(repo.id || summary.repository_id)}</dd></div><div><dt>Repository size</dt><dd>${formatBytes(repo.size_bytes ?? summary.repository_size_bytes)}</dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
+  return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'}])}`;
 }
 function setAvatarFallback() {
   avatarImage.hidden = true;
@@ -157,6 +192,9 @@ async function loadUserProfile() {
     const user = response.data || {};
     profileName.textContent = user.display_name || 'Signed in user';
     profileRole.textContent = user.role || '';
+    currentUserRole = user.role || '';
+    if (currentView === 'volume' && volumeSnapshots) content.innerHTML = renderVolumeTimeline();
+    else if (currentView === 'repository') view('repository');
     avatarFallback.textContent = (user.initials || '?').slice(0, 3);
     const picture = typeof user.picture_url === 'string' ? user.picture_url : '';
     if (!picture || new URL(picture, window.location.href).protocol !== 'https:') { setAvatarFallback(); return; }
@@ -167,6 +205,7 @@ async function loadUserProfile() {
   } catch (_) {
     profileName.textContent = 'Signed in user';
     profileRole.textContent = '';
+    currentUserRole = '';
     avatarFallback.textContent = '?';
     setAvatarFallback();
   }
@@ -210,15 +249,25 @@ async function view(name, forceRefresh = false) {
     let body;
     let rendered;
     if (name === 'dashboard') {
-      const responses = await Promise.allSettled([load('/api/v1/status', forceRefresh), load('/api/v1/targets', forceRefresh)]);
+      const responses = await Promise.allSettled([
+        load('/api/v1/status', forceRefresh), load('/api/v1/targets', forceRefresh),
+        load('/api/v1/repository', forceRefresh), load('/api/v1/repository/check', forceRefresh),
+      ]);
       if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
-      body = responses.find(result => result.status === 'fulfilled')?.value;
-      rendered = dashboard(responses[0].value, responses[1].value);
+      body = responses[0].value;
+      rendered = dashboard(responses[0].value, responses[1].value, responses[2].value, responses[3].value);
+    } else if (name === 'repository') {
+      const responses = await Promise.allSettled([
+        load('/api/v1/repository', forceRefresh), load('/api/v1/repository/check', forceRefresh), load('/api/v1/status', forceRefresh),
+      ]);
+      if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
+      body = responses[2].value;
+      rendered = repositoryView(responses[0].value, responses[1].value, responses[2].value);
     } else {
       const path = name === 'volume' ? `/api/v1/targets/${encodeURIComponent(selectedVolume)}/snapshots` : name === 'targets' ? '/api/v1/targets' : `/api/v1/${name}`;
       body = await load(path, forceRefresh);
       if (sequence !== requestSequence) return;
-      if (name === 'targets') rendered = panel('All volumes', 'Select a volume to review its policy and backup timeline.', targetTable(items(body.data, 'targets')));
+      if (name === 'targets') rendered = volumeList(items(body.data, 'targets'));
       if (name === 'volume') {
         const snapshots = items(body.data, 'snapshots');
         volumeSnapshots = snapshots === null ? null : snapshots.filter(item => !item.target || item.target === selectedVolume);
@@ -252,6 +301,15 @@ async function view(name, forceRefresh = false) {
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => view(button.dataset.view)));
 document.querySelector('#refresh').addEventListener('click', () => view(currentView, true));
+content.addEventListener('input', event => {
+  if (event.target.id !== 'volume-search') return;
+  const query = event.target.value.trim().toLowerCase();
+  const rows = [...content.querySelectorAll('#volume-table tbody tr')];
+  let visible = 0;
+  rows.forEach(row => { row.hidden = !row.textContent.toLowerCase().includes(query); if (!row.hidden) visible++; });
+  const count = content.querySelector('#volume-count');
+  if (count) count.textContent = `${visible} ${visible === 1 ? 'volume' : 'volumes'}`;
+});
 content.addEventListener('click', event => {
   const volume = event.target.closest('[data-volume]');
   if (volume) { selectedVolume = volume.dataset.volume; selectedSnapshot = ''; volumeSnapshots = null; volumeRetention = null; view('volume'); return; }
