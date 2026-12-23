@@ -313,6 +313,26 @@ func TestResticEnvironmentDoesNotInheritCredentials(t *testing.T) {
 	}
 }
 
+func TestProfileFallbackAndPictureURLValidation(t *testing.T) {
+	if got := identityDisplayName(map[string]any{"preferred_username": "alice@example.test"}, "subject-id"); got != "alice@example.test" {
+		t.Fatalf("display name=%q", got)
+	}
+	if got := initials(identityDisplayName(map[string]any{"name": "Alice Example"}, "subject-id")); got != "AE" {
+		t.Fatalf("initials=%q", got)
+	}
+	if got := initials(identityDisplayName(nil, "subject-id")); got != "SU" {
+		t.Fatalf("subject initials=%q", got)
+	}
+	for _, value := range []string{"http://avatar.example/me.png", "javascript:alert(1)", "https://user:pass@avatar.example/me.png", "https://avatar.example/me.png#fragment", "data:image/svg+xml,bad"} {
+		if got := validatedPictureURL(map[string]any{"picture": value}); got != "" {
+			t.Errorf("unsafe picture URL accepted: %q", got)
+		}
+	}
+	if got := validatedPictureURL(map[string]any{"picture": "https://avatar.example/me.png?size=64"}); got != "https://avatar.example/me.png?size=64" {
+		t.Fatalf("picture URL=%q", got)
+	}
+}
+
 func TestOIDCURLValidation(t *testing.T) {
 	for _, value := range []string{"https://identity.example/issuer", "http://localhost:9000/issuer", "http://127.0.0.1:9000/callback"} {
 		if err := validateOIDCURL(value, true); err != nil {
@@ -438,7 +458,7 @@ func signIDToken(key *rsa.PrivateKey, claims map[string]any) (string, error) {
 
 func TestOIDCLoginStateNonceAndRoleFlow(t *testing.T) {
 	now := time.Now().UTC()
-	idp := &fakeOIDC{identity: Identity{Subject: "sub-1", Claims: map[string]any{"roles": []any{"Viewer"}}, Expires: now.Add(time.Hour)}}
+	idp := &fakeOIDC{identity: Identity{Subject: "sub-1", Claims: map[string]any{"roles": []any{"Viewer"}, "name": "Alice Example", "picture": "https://identity.example/avatar.png"}, Expires: now.Add(time.Hour)}}
 	s := testServer(t, &fakeRepository{}, idp, func() time.Time { return now })
 	login := httptest.NewRecorder()
 	s.Handler().ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
@@ -487,6 +507,21 @@ func TestOIDCLoginStateNonceAndRoleFlow(t *testing.T) {
 	s.Handler().ServeHTTP(read, req)
 	if read.Code != http.StatusOK {
 		t.Fatalf("authenticated GET status=%d body=%s", read.Code, read.Body.String())
+	}
+	profile := httptest.NewRecorder()
+	profileReq := httptest.NewRequest(http.MethodGet, "/api/v1/session", nil)
+	profileReq.AddCookie(sessionCookie)
+	s.Handler().ServeHTTP(profile, profileReq)
+	profileBody := decodeEnvelope(t, profile)
+	if profile.Code != http.StatusOK {
+		t.Fatalf("session profile status=%d", profile.Code)
+	}
+	profileData := profileBody.Data.(map[string]any)
+	if profileData["display_name"] != "Alice Example" || profileData["initials"] != "AE" || profileData["picture_url"] != "https://identity.example/avatar.png" || profileData["role"] != "Viewer" {
+		t.Fatalf("profile=%+v", profileData)
+	}
+	if _, ok := profileData["sub"]; ok {
+		t.Fatalf("profile exposes OIDC subject: %+v", profileData)
 	}
 }
 

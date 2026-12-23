@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/pheelee/swarm-backup/internal/config"
@@ -43,9 +44,12 @@ const (
 )
 
 type Session struct {
-	Subject string
-	Role    Role
-	Expires time.Time
+	Subject     string
+	DisplayName string
+	AvatarURL   string
+	Initials    string
+	Role        Role
+	Expires     time.Time
 }
 
 type Config struct {
@@ -289,6 +293,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/auth/callback", s.callback)
 	mux.HandleFunc("/auth/logout", s.logout)
 	mux.HandleFunc("/auth/signed-out", s.signedOut)
+	mux.HandleFunc("/api/v1/session", s.requireViewer(s.sessionInfo))
 	mux.HandleFunc("/api/v1/status", s.requireViewer(s.status))
 	mux.HandleFunc("/api/v1/targets", s.requireViewer(s.targets))
 	mux.HandleFunc("/api/v1/targets/", s.requireViewer(s.targetRoute))
@@ -307,7 +312,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' https:; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -400,7 +405,8 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	if len(s.sessions) >= maxSessions {
 		s.evictEarliestSessionLocked()
 	}
-	s.sessions[sessionID] = Session{Subject: identity.Subject, Role: role, Expires: identity.Expires}
+	displayName := identityDisplayName(identity.Claims, identity.Subject)
+	s.sessions[sessionID] = Session{Subject: identity.Subject, DisplayName: displayName, AvatarURL: validatedPictureURL(identity.Claims), Initials: initials(displayName), Role: role, Expires: identity.Expires}
 	s.sessionMu.Unlock()
 	maxAge := int(identity.Expires.Sub(s.now()).Seconds())
 	if maxAge < 1 {
@@ -483,6 +489,20 @@ func (s *Server) requireViewer(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) sessionInfo(w http.ResponseWriter, r *http.Request) {
+	session, ok := r.Context().Value(sessionContextKey{}).(Session)
+	if !ok {
+		s.writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication required", Refresh{})
+		return
+	}
+	var picture any
+	if session.AvatarURL != "" {
+		picture = session.AvatarURL
+	}
+	data := map[string]any{"display_name": session.DisplayName, "initials": session.Initials, "role": session.Role, "picture_url": picture}
+	s.writeJSON(w, http.StatusOK, data, nil, Refresh{RefreshedAt: s.now().UTC().Format(time.RFC3339), Source: "session", Stale: false})
+}
+
 func (s *Server) session(r *http.Request) (Session, bool) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil {
@@ -528,6 +548,62 @@ func roleFromClaims(claims map[string]any, claimName string) Role {
 		}
 	}
 	return ""
+}
+
+func identityDisplayName(claims map[string]any, subject string) string {
+	for _, key := range []string{"name", "preferred_username", "email"} {
+		if value, ok := claims[key].(string); ok {
+			if clean := cleanDisplayName(value); clean != "" {
+				return clean
+			}
+		}
+	}
+	if clean := cleanDisplayName(subject); clean != "" {
+		return clean
+	}
+	return "User"
+}
+
+func cleanDisplayName(value string) string {
+	clean := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, value)), " ")
+	runes := []rune(clean)
+	if len(runes) > 120 {
+		clean = string(runes[:120])
+	}
+	return clean
+}
+
+func validatedPictureURL(claims map[string]any) string {
+	value, _ := claims["picture"].(string)
+	if value == "" || len(value) > 2048 || strings.ContainsAny(value, "\r\n\t ") {
+		return ""
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || !parsed.IsAbs() || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
+		return ""
+	}
+	return parsed.String()
+}
+
+func initials(name string) string {
+	parts := strings.Fields(name)
+	if len(parts) == 0 {
+		return "?"
+	}
+	first := []rune(parts[0])
+	if len(parts) == 1 {
+		if len(first) > 1 {
+			return strings.ToUpper(string(first[:2]))
+		}
+		return strings.ToUpper(string(first))
+	}
+	last := []rune(parts[len(parts)-1])
+	return strings.ToUpper(string(first[:1]) + string(last[:1]))
 }
 
 func roleAllowed(actual, required Role) bool {

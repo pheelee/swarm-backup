@@ -26,6 +26,13 @@ const formatUTC = value => {
 const content = document.querySelector('#content');
 const previewNotice = document.querySelector('#preview-notice');
 const themeSelect = document.querySelector('#theme-select');
+const userMenu = document.querySelector('#user-menu');
+const userMenuTrigger = document.querySelector('#user-menu-trigger');
+const userMenuPanel = document.querySelector('#user-menu-panel');
+const avatarFallback = document.querySelector('#avatar-fallback');
+const avatarImage = document.querySelector('#avatar-image');
+const profileName = document.querySelector('#profile-name');
+const profileRole = document.querySelector('#profile-role');
 const labels = {
   dashboard: ['DASHBOARD', 'Overview', 'A clear view of your backups, all in one place.'],
   targets: ['REPOSITORY', 'Volumes', 'Browse the volumes in your backup repository.'],
@@ -139,6 +146,41 @@ function dashboard(status, targets) {
 function renderVolumeTimeline() {
   return `<button type="button" class="back-link" data-navigate="targets">← All volumes</button>${retentionPolicy(volumeRetention)}${panel('Backup timeline', 'When backups were taken and their retention reasons.', snapshotTimeline(volumeSnapshots))}`;
 }
+function setAvatarFallback() {
+  avatarImage.hidden = true;
+  avatarImage.removeAttribute('src');
+  avatarFallback.hidden = false;
+}
+async function loadUserProfile() {
+  try {
+    const response = await load('/api/v1/session');
+    const user = response.data || {};
+    profileName.textContent = user.display_name || 'Signed in user';
+    profileRole.textContent = user.role || '';
+    avatarFallback.textContent = (user.initials || '?').slice(0, 3);
+    const picture = typeof user.picture_url === 'string' ? user.picture_url : '';
+    if (!picture || new URL(picture, window.location.href).protocol !== 'https:') { setAvatarFallback(); return; }
+    avatarImage.referrerPolicy = 'no-referrer';
+    avatarImage.onload = () => { avatarImage.hidden = false; avatarFallback.hidden = true; };
+    avatarImage.onerror = setAvatarFallback;
+    avatarImage.src = picture;
+  } catch (_) {
+    profileName.textContent = 'Signed in user';
+    profileRole.textContent = '';
+    avatarFallback.textContent = '?';
+    setAvatarFallback();
+  }
+}
+function setUserMenuOpen(open) {
+  userMenuPanel.hidden = !open;
+  userMenuTrigger.setAttribute('aria-expanded', String(open));
+  if (open) userMenuPanel.querySelector('[role="menuitem"]')?.focus();
+  else userMenuTrigger.focus();
+}
+userMenuTrigger.addEventListener('click', () => setUserMenuOpen(userMenuPanel.hidden));
+document.addEventListener('click', event => { if (!userMenu.contains(event.target) && !userMenuPanel.hidden) setUserMenuOpen(false); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape' && !userMenuPanel.hidden) setUserMenuOpen(false); });
+
 function showError(message) {
   content.innerHTML = `<div class="panel"><div class="error-state"><strong>Unable to load this view</strong>${escapeHTML(message)}<p class="empty-note">Check your connection or try refreshing.</p></div></div>`;
 }
@@ -224,4 +266,5 @@ content.addEventListener('click', event => {
   const button = event.target.closest('[data-navigate]');
   if (button) view(button.dataset.navigate);
 });
+loadUserProfile();
 view(currentView);

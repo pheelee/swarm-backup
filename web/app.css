@@ -14,6 +14,7 @@
 :root[data-theme="dark"] { color-scheme: dark; --bg: #09090b; --sidebar: #0c0c0e; --surface: #101013; --surface-muted: #151518; --border: #26262b; --text: #eeeeef; --muted: #95959e; --subtle: #676770; --active: #222226; --hover: #1b1b1f; --accent: #ae83ff; --accent-soft: #211634; --good: #5ccba3; --good-bg: #11291f; --warn: #e8b36a; --warn-bg: #302416; --shadow: none; }
 :root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
 button, select { font: inherit; }
 button { color: inherit; cursor: pointer; }
@@ -48,6 +49,17 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .refresh-button:hover, .theme-control:hover { background: var(--hover); }
 .logout-button { height: 35px; padding: 0 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--muted); box-shadow: var(--shadow); font-size: 12px; }
 .logout-button:hover { background: var(--hover); color: var(--text); }
+.user-menu { position: relative; }
+.user-avatar-button { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 700; }
+.avatar-fallback { display: grid; place-items: center; width: 100%; height: 100%; }
+.user-avatar-button img { width: 100%; height: 100%; object-fit: cover; }
+.user-menu-panel { position: absolute; z-index: 30; top: calc(100% + 9px); right: 0; width: 220px; padding: 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); box-shadow: 0 8px 28px rgb(0 0 0 / 14%); }
+.user-menu-panel[hidden] { display: none; }
+.user-menu-profile { display: grid; gap: 2px; padding: 9px 10px 12px; }
+.user-menu-profile strong { color: var(--text); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.user-menu-profile span { color: var(--muted); font-size: 11px; }
+.user-menu-panel form { border-top: 1px solid var(--border); padding-top: 6px; }
+.user-menu-panel .logout-button { width: 100%; border: 0; box-shadow: none; text-align: left; }
 .page { max-width: 1500px; margin: 0 auto; padding: 39px 38px 70px; }
 .page-heading { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 29px; }
 .eyebrow { color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
