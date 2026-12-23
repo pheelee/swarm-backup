@@ -3,21 +3,36 @@ package ui
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/pheelee/swarm-backup/internal/config"
+	"github.com/pheelee/swarm-backup/internal/failure"
+	"github.com/pheelee/swarm-backup/internal/repository"
 	"golang.org/x/oauth2"
 )
 
-const actionCookie = "sb_ui_session"
+const (
+	sessionCookieName = "sb_ui_session"
+	stateCookieName   = "sb_ui_oidc_state"
+	flowLifetime      = 10 * time.Minute
+	maxSessions       = 4096
+	maxOIDCFlows      = 1024
+	defaultCacheTTL   = 5 * time.Minute
+	defaultCacheItems = 64
+)
 
 type Role string
 
@@ -28,84 +43,244 @@ const (
 )
 
 type Session struct {
-	Subject, Role string
-	Expires       time.Time
+	Subject string
+	Role    Role
+	Expires time.Time
 }
-type Config struct{ Address, OIDCIssuer, OIDCClientID, OIDCClientSecret, OIDCRedirectURL, RoleClaim, BaseURL string }
 
-type Server struct {
-	config   Config
-	mu       sync.RWMutex
-	sessions map[string]Session
-	cache    map[string]CacheEntry
+type Config struct {
+	Address         string
+	OIDCIssuer      string
+	OIDCClientID    string
+	OIDCRedirectURL string
+	RoleClaim       string
+	CacheTTL        time.Duration
+	MaxCacheEntries int
+	CookieSecure    bool
+}
+
+type Identity struct {
+	Subject string
+	Claims  map[string]any
+	Expires time.Time
+}
+
+type OIDCClient interface {
+	AuthCodeURL(state, nonce, pkceVerifier string) string
+	Exchange(context.Context, string, string, string) (Identity, error)
+}
+
+type oidcClient struct {
 	provider *oidc.Provider
-	verifier *oidc.IDTokenVerifier
 	oauth    *oauth2.Config
-	states   map[string]string
-	nonces   map[string]string
-}
-type CacheEntry struct {
-	Value       any
-	RefreshedAt time.Time
 }
 
-type ActionRequest struct {
-	Target       string            `json:"target,omitempty"`
-	Node         string            `json:"node,omitempty"`
-	Snapshot     string            `json:"snapshot,omitempty"`
-	Force        string            `json:"force,omitempty"`
-	Acknowledged bool              `json:"acknowledged"`
-	Settings     map[string]string `json:"settings,omitempty"`
+func (c *oidcClient) AuthCodeURL(state, nonce, pkceVerifier string) string {
+	return c.oauth.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(pkceVerifier))
 }
 
-type envelope struct {
-	Data    any        `json:"data,omitempty"`
-	Error   *ErrorBody `json:"error,omitempty"`
-	Refresh Refresh    `json:"refresh"`
+func (c *oidcClient) Exchange(ctx context.Context, code, nonce, pkceVerifier string) (Identity, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	token, err := c.oauth.Exchange(ctx, code, oauth2.VerifierOption(pkceVerifier))
+	if err != nil {
+		return Identity{}, err
+	}
+	raw, ok := token.Extra("id_token").(string)
+	if !ok || raw == "" {
+		return Identity{}, errors.New("OIDC response is missing an ID token")
+	}
+	verifier := c.provider.Verifier(&oidc.Config{ClientID: c.oauth.ClientID})
+	idToken, err := verifier.Verify(ctx, raw)
+	if err != nil {
+		return Identity{}, err
+	}
+	var claims map[string]any
+	if err := idToken.Claims(&claims); err != nil {
+		return Identity{}, err
+	}
+	claimNonce, _ := claims["nonce"].(string)
+	if nonce == "" || claimNonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(claimNonce)) != 1 {
+		return Identity{}, errors.New("OIDC nonce validation failed")
+	}
+	subject, _ := claims["sub"].(string)
+	if subject == "" {
+		return Identity{}, errors.New("OIDC ID token has no subject")
+	}
+	return Identity{Subject: subject, Claims: claims, Expires: idToken.Expiry}, nil
 }
-type ErrorBody struct {
-	Code    string `json:"code,omitempty"`
-	Message string `json:"message,omitempty"`
-}
+
 type Refresh struct {
 	RefreshedAt string `json:"refreshed_at"`
 	Source      string `json:"source"`
 	Stale       bool   `json:"stale"`
 }
 
+type ErrorBody struct {
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details"`
+}
+
+type envelope struct {
+	Data    any        `json:"data"`
+	Error   *ErrorBody `json:"error"`
+	Refresh Refresh    `json:"refresh"`
+}
+
+type CacheEntry struct {
+	Value       any
+	RefreshedAt time.Time
+	LastAccess  time.Time
+}
+
+type loginFlow struct {
+	nonce   string
+	pkce    string
+	expires time.Time
+}
+
+type sessionContextKey struct{}
+type refreshInfo struct {
+	RefreshedAt time.Time
+	Source      string
+	Stale       bool
+}
+
+type Server struct {
+	config Config
+	repo   ReadRepository
+	oidc   OIDCClient
+	now    func() time.Time
+
+	sessionMu sync.Mutex
+	sessions  map[string]Session
+	flows     map[string]loginFlow
+
+	cacheMu sync.Mutex
+	cache   map[string]CacheEntry
+}
+
 func NewFromEnv() (*Server, error) {
-	cfg := Config{
-		Address: envOr("SB_UI_ADDRESS", ":8080"), OIDCIssuer: strings.TrimSpace(os.Getenv("SB_OIDC_ISSUER")),
-		OIDCClientID: os.Getenv("SB_OIDC_CLIENT_ID"), OIDCClientSecret: os.Getenv("SB_OIDC_CLIENT_SECRET"),
-		OIDCRedirectURL: os.Getenv("SB_OIDC_REDIRECT_URL"), RoleClaim: envOr("SB_OIDC_ROLE_CLAIM", "roles"), BaseURL: envOr("SB_UI_BASE_URL", ""),
+	if err := config.LoadEnvironmentFileFromEnv(); err != nil {
+		return nil, fmt.Errorf("load UI configuration: %w", err)
 	}
-	if secretFile := strings.TrimSpace(os.Getenv("SB_OIDC_CLIENT_SECRET_FILE")); secretFile != "" {
-		secret, err := os.ReadFile(secretFile)
-		if err != nil {
-			return nil, errors.New("read OIDC client secret: " + err.Error())
-		}
-		cfg.OIDCClientSecret = strings.TrimSpace(string(secret))
-	}
-	if cfg.OIDCIssuer == "" || cfg.OIDCClientID == "" || cfg.OIDCClientSecret == "" || cfg.OIDCRedirectURL == "" {
-		return nil, errors.New("OIDC issuer, client ID, client secret, and redirect URL are required")
-	}
-	provider, err := oidc.NewProvider(context.Background(), cfg.OIDCIssuer)
+	appConfig, err := config.FromEnv()
 	if err != nil {
-		return nil, errors.New("discover OIDC provider: " + err.Error())
+		return nil, fmt.Errorf("parse UI repository configuration: %w", err)
 	}
-	oauth := &oauth2.Config{ClientID: cfg.OIDCClientID, ClientSecret: cfg.OIDCClientSecret, RedirectURL: cfg.OIDCRedirectURL, Endpoint: provider.Endpoint(), Scopes: []string{oidc.ScopeOpenID, "profile", "email"}}
-	server := &Server{config: cfg, sessions: map[string]Session{}, cache: map[string]CacheEntry{}, provider: provider, verifier: provider.Verifier(&oidc.Config{ClientID: cfg.OIDCClientID}), oauth: oauth, states: map[string]string{}, nonces: map[string]string{}}
-	return server, nil
+	if err := appConfig.RequireRepository(); err != nil {
+		return nil, err
+	}
+
+	uiConfig := Config{
+		Address:         envOr("SB_UI_ADDRESS", ":8080"),
+		OIDCIssuer:      strings.TrimSpace(os.Getenv("SB_OIDC_ISSUER")),
+		OIDCClientID:    strings.TrimSpace(os.Getenv("SB_OIDC_CLIENT_ID")),
+		OIDCRedirectURL: strings.TrimSpace(os.Getenv("SB_OIDC_REDIRECT_URL")),
+		RoleClaim:       envOr("SB_OIDC_ROLE_CLAIM", "roles"),
+		CacheTTL:        defaultCacheTTL,
+		MaxCacheEntries: defaultCacheItems,
+		CookieSecure:    true,
+	}
+	secretPath := strings.TrimSpace(os.Getenv("SB_OIDC_CLIENT_SECRET_FILE"))
+	if secretPath == "" {
+		secretPath = "/run/secrets/sb_oidc_client_secret"
+	}
+	secretBytes, err := os.ReadFile(secretPath)
+	if err != nil {
+		return nil, errors.New("read OIDC client secret from configured secret file")
+	}
+	clientSecret := strings.TrimSuffix(strings.TrimSuffix(string(secretBytes), "\n"), "\r")
+	if clientSecret == "" {
+		return nil, errors.New("OIDC client secret is empty")
+	}
+	if uiConfig.OIDCIssuer == "" || uiConfig.OIDCClientID == "" || uiConfig.OIDCRedirectURL == "" {
+		return nil, errors.New("OIDC issuer, client ID, and redirect URL are required")
+	}
+	if err := validateOIDCURL(uiConfig.OIDCIssuer, false); err != nil {
+		return nil, errors.New("OIDC issuer must be an absolute HTTPS URL")
+	}
+	if err := validateOIDCURL(uiConfig.OIDCRedirectURL, true); err != nil {
+		return nil, errors.New("OIDC redirect URL must be an absolute HTTPS URL")
+	}
+
+	providerCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	provider, err := oidc.NewProvider(providerCtx, uiConfig.OIDCIssuer)
+	if err != nil {
+		return nil, errors.New("discover configured OIDC provider")
+	}
+	oauth := &oauth2.Config{
+		ClientID:     uiConfig.OIDCClientID,
+		ClientSecret: clientSecret,
+		RedirectURL:  uiConfig.OIDCRedirectURL,
+		Endpoint:     provider.Endpoint(),
+		Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
+	}
+	reader, err := newReadRepository(appConfig)
+	if err != nil {
+		return nil, err
+	}
+	return newServer(uiConfig, reader, &oidcClient{provider: provider, oauth: oauth}, time.Now)
+}
+
+func validateOIDCURL(value string, allowLoopbackHTTP bool) error {
+	parsed, err := url.Parse(value)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+		return errors.New("invalid OIDC URL")
+	}
+	if parsed.Scheme == "https" {
+		return nil
+	}
+	if allowLoopbackHTTP && parsed.Scheme == "http" {
+		host := parsed.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return errors.New("OIDC URL must use HTTPS")
+}
+
+func newServer(cfg Config, reader ReadRepository, oidcFlow OIDCClient, now func() time.Time) (*Server, error) {
+	if reader == nil {
+		return nil, errors.New("read-only repository is required")
+	}
+	if oidcFlow == nil {
+		return nil, errors.New("OIDC client is required")
+	}
+	if cfg.Address == "" {
+		cfg.Address = ":8080"
+	}
+	if cfg.RoleClaim == "" {
+		cfg.RoleClaim = "roles"
+	}
+	if cfg.CacheTTL <= 0 {
+		cfg.CacheTTL = defaultCacheTTL
+	}
+	if cfg.MaxCacheEntries <= 0 {
+		cfg.MaxCacheEntries = defaultCacheItems
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &Server{config: cfg, repo: reader, oidc: oidcFlow, now: now, sessions: make(map[string]Session), flows: make(map[string]loginFlow), cache: make(map[string]CacheEntry)}, nil
 }
 
 func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
 	}
 	return fallback
 }
 
-func (s *Server) ListenAndServe() error { return http.ListenAndServe(s.config.Address, s.Handler()) }
+func (s *Server) ListenAndServe() error {
+	server := &http.Server{Addr: s.config.Address, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+	return server.ListenAndServe()
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -113,20 +288,308 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/auth/login", s.login)
 	mux.HandleFunc("/auth/callback", s.callback)
 	mux.HandleFunc("/auth/logout", s.logout)
-	mux.HandleFunc("/api/v1/status", s.require(Viewer, s.status))
-	mux.HandleFunc("/api/v1/targets", s.require(Viewer, s.targetsRouter))
-	mux.HandleFunc("/api/v1/nodes", s.require(Viewer, s.nodesRouter))
-	mux.HandleFunc("/api/v1/snapshots/", s.require(Viewer, s.snapshotDetail))
-	mux.HandleFunc("/api/v1/repository", s.require(Viewer, s.repository))
-	mux.HandleFunc("/api/v1/repository/check", s.require(Viewer, s.repositoryCheck))
-	mux.HandleFunc("/api/v1/actions/", s.actions)
-	mux.Handle("/", http.FileServer(http.Dir(webDir())))
-	return mux
+	mux.HandleFunc("/auth/signed-out", s.signedOut)
+	mux.HandleFunc("/api/v1/status", s.requireViewer(s.status))
+	mux.HandleFunc("/api/v1/targets", s.requireViewer(s.targets))
+	mux.HandleFunc("/api/v1/targets/", s.requireViewer(s.targetRoute))
+	mux.HandleFunc("/api/v1/snapshots/", s.requireViewer(s.snapshotRoute))
+	mux.HandleFunc("/api/v1/nodes", s.requireViewer(s.nodes))
+	mux.HandleFunc("/api/v1/nodes/", s.requireViewer(s.nodeRoute))
+	mux.HandleFunc("/api/v1/repository", s.requireViewer(s.repositorySummary))
+	mux.HandleFunc("/api/v1/repository/check", s.requireViewer(s.repositoryCheck))
+	mux.HandleFunc("/api/v1/", s.apiNotFound)
+	mux.HandleFunc("/", s.frontend)
+	return securityHeaders(mux)
 }
 
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; object-src 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("healthy\n"))
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", Refresh{})
+		return
+	}
+	state, err := randomToken()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "OIDC_ERROR", "Unable to start login", Refresh{})
+		return
+	}
+	nonce, err := randomToken()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "OIDC_ERROR", "Unable to start login", Refresh{})
+		return
+	}
+	pkce, err := randomToken()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "OIDC_ERROR", "Unable to start login", Refresh{})
+		return
+	}
+	now := s.now()
+	s.sessionMu.Lock()
+	s.purgeFlowsLocked(now)
+	if len(s.flows) >= maxOIDCFlows {
+		s.sessionMu.Unlock()
+		s.writeError(w, http.StatusServiceUnavailable, "LOGIN_CAPACITY", "Login is temporarily unavailable", Refresh{})
+		return
+	}
+	s.flows[state] = loginFlow{nonce: nonce, pkce: pkce, expires: now.Add(flowLifetime)}
+	s.sessionMu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: stateCookieName, Value: state, Path: "/auth/callback", MaxAge: int(flowLifetime.Seconds()), HttpOnly: true, Secure: s.config.CookieSecure, SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, s.oidc.AuthCodeURL(state, nonce, pkce), http.StatusFound)
+}
+
+func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", Refresh{})
+		return
+	}
+	state := r.URL.Query().Get("state")
+	stateCookie, cookieErr := r.Cookie(stateCookieName)
+	clearCookie(w, stateCookieName, "/auth/callback", s.config.CookieSecure)
+	if cookieErr != nil || state == "" || subtle.ConstantTimeCompare([]byte(state), []byte(stateCookie.Value)) != 1 {
+		s.writeError(w, http.StatusBadRequest, "OIDC_STATE_INVALID", "Login state is invalid or expired", Refresh{})
+		return
+	}
+	s.sessionMu.Lock()
+	flow, found := s.flows[state]
+	delete(s.flows, state)
+	s.sessionMu.Unlock()
+	if !found || !s.now().Before(flow.expires) {
+		s.writeError(w, http.StatusBadRequest, "OIDC_STATE_INVALID", "Login state is invalid or expired", Refresh{})
+		return
+	}
+	if providerErr := r.URL.Query().Get("error"); providerErr != "" {
+		s.writeError(w, http.StatusUnauthorized, "OIDC_LOGIN_FAILED", "Identity provider rejected login", Refresh{})
+		return
+	}
+	identity, err := s.oidc.Exchange(r.Context(), r.URL.Query().Get("code"), flow.nonce, flow.pkce)
+	if err != nil || identity.Subject == "" || !identity.Expires.After(s.now()) {
+		s.writeError(w, http.StatusUnauthorized, "OIDC_TOKEN_INVALID", "Identity token was rejected", Refresh{})
+		return
+	}
+	role := roleFromClaims(identity.Claims, s.config.RoleClaim)
+	if role == "" {
+		s.writeError(w, http.StatusForbidden, "OIDC_ROLE_MISSING", "No configured UI role was present", Refresh{})
+		return
+	}
+	sessionID, err := randomToken()
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "SESSION_ERROR", "Unable to create a session", Refresh{})
+		return
+	}
+	s.sessionMu.Lock()
+	s.purgeSessionsLocked(s.now())
+	if len(s.sessions) >= maxSessions {
+		s.evictEarliestSessionLocked()
+	}
+	s.sessions[sessionID] = Session{Subject: identity.Subject, Role: role, Expires: identity.Expires}
+	s.sessionMu.Unlock()
+	maxAge := int(identity.Expires.Sub(s.now()).Seconds())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: sessionID, Path: "/", MaxAge: maxAge, HttpOnly: true, Secure: s.config.CookieSecure, SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST to log out", Refresh{})
+		return
+	}
+	if cookie, err := r.Cookie(sessionCookieName); err == nil {
+		s.sessionMu.Lock()
+		delete(s.sessions, cookie.Value)
+		s.sessionMu.Unlock()
+	}
+	clearCookie(w, sessionCookieName, "/", s.config.CookieSecure)
+	http.Redirect(w, r, "/auth/signed-out", http.StatusSeeOther)
+}
+
+func (s *Server) signedOut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", Refresh{})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Signed out</title><body><main><h1>You are signed out</h1><p>Your swarm-backup UI session has ended.</p><a href=\"/auth/login\">Sign in again</a></main></body></html>"))
+}
+
+func clearCookie(w http.ResponseWriter, name, path string, secure bool) {
+	http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: path, MaxAge: -1, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
+}
+
+func (s *Server) purgeFlowsLocked(now time.Time) {
+	for state, flow := range s.flows {
+		if !now.Before(flow.expires) {
+			delete(s.flows, state)
+		}
+	}
+}
+func (s *Server) purgeSessionsLocked(now time.Time) {
+	for id, session := range s.sessions {
+		if !now.Before(session.Expires) {
+			delete(s.sessions, id)
+		}
+	}
+}
+func (s *Server) evictEarliestSessionLocked() {
+	var oldestID string
+	var oldest time.Time
+	for id, session := range s.sessions {
+		if oldestID == "" || session.Expires.Before(oldest) {
+			oldestID, oldest = id, session.Expires
+		}
+	}
+	if oldestID != "" {
+		delete(s.sessions, oldestID)
+	}
+}
+
+func (s *Server) requireViewer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Read-only endpoint", Refresh{})
+			return
+		}
+		session, ok := s.session(r)
+		if !ok {
+			s.writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication required", Refresh{})
+			return
+		}
+		if !roleAllowed(session.Role, Viewer) {
+			s.writeError(w, http.StatusForbidden, "FORBIDDEN", "Insufficient role", Refresh{})
+			return
+		}
+		next(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, session)))
+	}
+}
+
+func (s *Server) session(r *http.Request) (Session, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return Session{}, false
+	}
+	now := s.now()
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	session, ok := s.sessions[cookie.Value]
+	if !ok {
+		return Session{}, false
+	}
+	if !now.Before(session.Expires) {
+		delete(s.sessions, cookie.Value)
+		return Session{}, false
+	}
+	return session, true
+}
+
+func roleFromClaims(claims map[string]any, claimName string) Role {
+	value, ok := claims[claimName]
+	if !ok {
+		return ""
+	}
+	values := make([]string, 0)
+	switch v := value.(type) {
+	case string:
+		values = append(values, v)
+	case []any:
+		for _, item := range v {
+			if role, ok := item.(string); ok {
+				values = append(values, role)
+			}
+		}
+	case []string:
+		values = append(values, v...)
+	}
+	for _, candidate := range []Role{Admin, Operator, Viewer} {
+		for _, value := range values {
+			if value == string(candidate) {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+func roleAllowed(actual, required Role) bool {
+	return actual == required || actual == Admin || (actual == Operator && required == Viewer)
+}
+
+func randomToken() (string, error) {
+	var value [32]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, status int, data any, errBody *ErrorBody, refresh Refresh) {
+	if refresh.RefreshedAt == "" {
+		refresh.RefreshedAt = s.now().UTC().Format(time.RFC3339)
+	}
+	if refresh.Source == "" {
+		refresh.Source = "none"
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(envelope{Data: data, Error: errBody, Refresh: refresh})
+}
+func (s *Server) writeError(w http.ResponseWriter, status int, code, message string, refresh Refresh) {
+	s.writeJSON(w, status, nil, &ErrorBody{Code: code, Message: message, Details: map[string]any{}}, refresh)
+}
+func (s *Server) apiNotFound(w http.ResponseWriter, _ *http.Request) {
+	s.writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found", Refresh{})
+}
+
+func (s *Server) frontend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", Refresh{})
+		return
+	}
+	if _, ok := s.session(r); !ok {
+		http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
+		return
+	}
+	name := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+	if name == "." || name == "" {
+		name = "index.html"
+	}
+	if strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	if name != "index.html" && name != "app.js" && name != "app.css" && name != "theme.js" {
+		http.NotFound(w, r)
+		return
+	}
+	if name == "index.html" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	}
+	http.ServeFile(w, r, filepath.Join(webDir(), name))
+}
 func webDir() string {
-	if v := os.Getenv("SB_UI_WEB_DIR"); v != "" {
-		return v
+	if value := strings.TrimSpace(os.Getenv("SB_UI_WEB_DIR")); value != "" {
+		return value
 	}
 	for _, candidate := range []string{"web", "/opt/swarm-backup-ui"} {
 		if _, err := os.Stat(candidate); err == nil {
@@ -136,405 +599,317 @@ func webDir() string {
 	return "/opt/swarm-backup-ui"
 }
 
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("healthy\n"))
+func (s *Server) cached(ctx context.Context, r *http.Request, key string, loader func(context.Context) (any, error)) (any, Refresh, error) {
+	now := s.now()
+	force := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true") || strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
+	s.cacheMu.Lock()
+	entry, found := s.cache[key]
+	if found && !force {
+		entry.LastAccess = now
+		s.cache[key] = entry
+		s.cacheMu.Unlock()
+		return entry.Value, Refresh{RefreshedAt: entry.RefreshedAt.UTC().Format(time.RFC3339), Source: "cache", Stale: now.Sub(entry.RefreshedAt) > s.config.CacheTTL}, nil
+	}
+	s.cacheMu.Unlock()
+	value, err := loader(ctx)
+	if err != nil {
+		refresh := Refresh{RefreshedAt: now.UTC().Format(time.RFC3339), Source: "repository", Stale: false}
+		if found {
+			refresh = Refresh{RefreshedAt: entry.RefreshedAt.UTC().Format(time.RFC3339), Source: "cache", Stale: true}
+		}
+		return nil, refresh, err
+	}
+	s.cacheMu.Lock()
+	s.cache[key] = CacheEntry{Value: value, RefreshedAt: now, LastAccess: now}
+	for len(s.cache) > s.config.MaxCacheEntries {
+		s.evictOldestCacheLocked()
+	}
+	s.cacheMu.Unlock()
+	return value, Refresh{RefreshedAt: now.UTC().Format(time.RFC3339), Source: "repository", Stale: false}, nil
 }
-func (s *Server) login(w http.ResponseWriter, r *http.Request) {
-	state, err := randomToken()
-	if err != nil {
-		s.write(w, http.StatusInternalServerError, "OIDC_ERROR", "Failed to start login", nil)
-		return
-	}
-	nonce, err := randomToken()
-	if err != nil {
-		s.write(w, http.StatusInternalServerError, "OIDC_ERROR", "Failed to start login", nil)
-		return
-	}
-	s.mu.Lock()
-	s.states[state] = nonce
-	s.mu.Unlock()
-	http.Redirect(w, r, s.oauth.AuthCodeURL(state, oidc.Nonce(nonce)), http.StatusFound)
-}
-func randomToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b[:]), nil
-}
-
-func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	s.mu.Lock()
-	nonce, stateOK := s.states[state]
-	delete(s.states, state)
-	s.mu.Unlock()
-	if !stateOK {
-		s.write(w, http.StatusBadRequest, "OIDC_STATE_INVALID", "Invalid or expired OIDC state", nil)
-		return
-	}
-	oauthToken, err := s.oauth.Exchange(r.Context(), r.URL.Query().Get("code"))
-	if err != nil {
-		s.write(w, http.StatusUnauthorized, "OIDC_CALLBACK_FAILED", "OIDC callback failed", nil)
-		return
-	}
-	raw, ok := oauthToken.Extra("id_token").(string)
-	if !ok {
-		s.write(w, http.StatusBadRequest, "OIDC_ID_TOKEN_MISSING", "OIDC provider returned no ID token", nil)
-		return
-	}
-	token, err := s.verifier.Verify(r.Context(), raw)
-	if err != nil {
-		s.write(w, http.StatusBadRequest, "OIDC_ID_TOKEN_INVALID", "OIDC ID token rejected", nil)
-		return
-	}
-	var claims map[string]any
-	if err := token.Claims(&claims); err != nil {
-		s.write(w, http.StatusBadRequest, "OIDC_CLAIMS_INVALID", "OIDC claims rejected", nil)
-		return
-	}
-	if nonce != "" {
-		if claimNonce, _ := claims["nonce"].(string); claimNonce != nonce {
-			s.write(w, http.StatusBadRequest, "OIDC_NONCE_INVALID", "OIDC nonce rejected", nil)
-			return
+func (s *Server) evictOldestCacheLocked() {
+	oldestKey := ""
+	var oldest time.Time
+	for key, entry := range s.cache {
+		if oldestKey == "" || entry.LastAccess.Before(oldest) {
+			oldestKey, oldest = key, entry.LastAccess
 		}
 	}
-	role := roleFromClaims(claims, s.config.RoleClaim)
-	if role == "" {
-		s.write(w, http.StatusForbidden, "OIDC_ROLE_MISSING", "No configured UI role", nil)
-		return
+	if oldestKey != "" {
+		delete(s.cache, oldestKey)
 	}
-	sessionID, err := randomToken()
-	if err != nil {
-		s.write(w, http.StatusInternalServerError, "OIDC_ERROR", "Failed to create session", nil)
-		return
-	}
-	subject, _ := claims["sub"].(string)
-	expires := tokenExpiry(token)
-	s.mu.Lock()
-	s.sessions[sessionID] = Session{Subject: subject, Role: role, Expires: expires}
-	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: actionCookie, Value: sessionID, Path: "/", MaxAge: int(time.Until(expires).Seconds()), HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: actionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-func (s *Server) require(role Role, next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(actionCookie)
-		if err != nil {
-			s.write(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication required", nil)
-			return
-		}
-		s.mu.RLock()
-		session, ok := s.sessions[cookie.Value]
-		s.mu.RUnlock()
-		if !ok || time.Now().After(session.Expires) {
-			s.write(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Authentication required", nil)
-			return
-		}
-		if !roleAllowed(Role(session.Role), role) {
-			s.write(w, http.StatusForbidden, "FORBIDDEN", "Insufficient role", nil)
-			return
-		}
-		r = r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, session))
-		next(w, r)
-	}
-}
-
-type sessionContextKey struct{}
-
-func roleFromClaims(claims map[string]any, claimName string) string {
-	value, ok := claims[claimName]
-	if !ok {
-		return ""
-	}
-	var values []string
-	switch v := value.(type) {
-	case string:
-		values = []string{v}
-	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok {
-				values = append(values, s)
-			}
-		}
-	case []string:
-		values = v
-	}
-	hasViewer, hasOperator, hasAdmin := false, false, false
-	for _, value := range values {
-		switch value {
-		case "Viewer":
-			hasViewer = true
-		case "Operator":
-			hasOperator = true
-		case "Admin":
-			hasAdmin = true
-		}
-	}
-	if hasAdmin {
-		return "Admin"
-	}
-	if hasOperator {
-		return "Operator"
-	}
-	if hasViewer {
-		return "Viewer"
-	}
-	return ""
-}
-func tokenExpiry(token *oidc.IDToken) time.Time {
-	if !token.Expiry.IsZero() {
-		return token.Expiry
-	}
-	return time.Now().Add(time.Hour)
-}
-
-func roleAllowed(actual, required Role) bool {
-	return actual == required || actual == Admin || (actual == Operator && required == Viewer)
-}
-
-func (s *Server) write(w http.ResponseWriter, status int, code, message string, data any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	var body envelope
-	if code != "" {
-		body.Error = &ErrorBody{Code: code, Message: message}
-	} else {
-		body.Data = data
-	}
-	body.Refresh = Refresh{RefreshedAt: time.Now().UTC().Format(time.RFC3339), Source: "cache", Stale: false}
-	_ = json.NewEncoder(w).Encode(body)
-}
-
-func (s *Server) run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, envOr("SB_UI_SB_BINARY", "/usr/local/bin/sb"), args...)
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, errors.New(strings.TrimSpace(safeError(string(out), err)))
-	}
-	return out, nil
-}
-func safeError(out string, err error) string {
-	if out == "" {
-		return err.Error()
-	}
-	return out
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	s.refreshCLI(w, r, "status", []string{"status"})
+	value, refresh, err := s.cached(r.Context(), r, "status", func(ctx context.Context) (any, error) {
+		targets, err := s.repo.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		summary, err := s.repo.Summary(ctx)
+		if err != nil {
+			return nil, err
+		}
+		stale, duplicate, snapshots := 0, 0, 0
+		var latest *time.Time
+		for _, target := range targets {
+			snapshots += target.SnapshotCount
+			if target.Stale {
+				stale++
+			}
+			if target.Duplicate {
+				duplicate++
+			}
+			if target.LastBackup != nil && (latest == nil || target.LastBackup.After(*latest)) {
+				last := target.LastBackup.UTC()
+				latest = &last
+			}
+		}
+		return map[string]any{"repository": "connected", "repository_id": summary.ID, "repository_size_bytes": summary.SizeBytes, "targets": len(targets), "stale": stale, "duplicates": duplicate, "snapshot_count": snapshots, "last_backup": latest, "last_check": nil}, nil
+	})
+	if err != nil {
+		s.repositoryError(w, err, refresh)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
 }
 func (s *Server) targets(w http.ResponseWriter, r *http.Request) {
-	s.refreshCLI(w, r, "targets", []string{"ls"})
-}
-func (s *Server) targetsRouter(w http.ResponseWriter, r *http.Request) {
-	path := strings.Trim(r.URL.Path, "/")
-	parts := strings.Split(path, "/")
-	if len(parts) == 3 {
-		s.targets(w, r)
-		return
-	}
-	if len(parts) == 4 && parts[3] != "" {
-		s.write(w, 200, "", "", map[string]any{"target": parts[3]})
-		return
-	}
-	if len(parts) == 5 && parts[4] == "snapshots" {
-		s.write(w, 200, "", "", map[string]any{"snapshots": []any{}})
-		return
-	}
-	s.write(w, http.StatusNotFound, "NOT_FOUND", "Unknown target route", nil)
-}
-func (s *Server) nodes(w http.ResponseWriter, r *http.Request) {
-	s.write(w, 200, "", "", map[string]any{"nodes": []any{}, "note": "node data requires Docker/agent integration"})
-}
-func (s *Server) nodesRouter(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) == 3 {
-		s.nodes(w, r)
-		return
-	}
-	if len(parts) == 4 {
-		s.write(w, 200, "", "", map[string]any{"node": parts[3]})
-		return
-	}
-	s.write(w, http.StatusNotFound, "NOT_FOUND", "Unknown node route", nil)
-}
-func (s *Server) snapshotDetail(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) == 4 {
-		s.write(w, 200, "", "", map[string]any{"id": parts[3]})
-		return
-	}
-	s.write(w, http.StatusNotFound, "NOT_FOUND", "Unknown snapshot route", nil)
-}
-func (s *Server) repository(w http.ResponseWriter, r *http.Request) {
-	s.write(w, 200, "", "", map[string]any{"repository": "configured", "snapshots": []any{}})
-}
-func (s *Server) repositoryCheck(w http.ResponseWriter, r *http.Request) {
-	s.write(w, 200, "", "", map[string]any{"status": "unknown"})
-}
-func (s *Server) refreshCLI(w http.ResponseWriter, r *http.Request, key string, args []string) {
-	out, err := s.run(r.Context(), args...)
-	if err != nil {
-		s.write(w, http.StatusBadGateway, "REPOSITORY_UNAVAILABLE", "Repository query failed", nil)
-		return
-	}
-	s.mu.Lock()
-	s.cache[key] = CacheEntry{Value: string(out), RefreshedAt: time.Now().UTC()}
-	s.mu.Unlock()
-	s.write(w, 200, "", "", map[string]string{"raw": string(out)})
-}
-
-func (s *Server) actions(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < 4 {
-		s.write(w, http.StatusNotFound, "NOT_FOUND", "Unknown action", nil)
-		return
-	}
-	action := parts[3]
-	op := ""
-	if len(parts) > 4 {
-		op = parts[4]
-	}
-	var required Role
-	switch action {
-	case "backup", "restore", "relabel", "quiesce":
-		required = Operator
-	case "forget", "prune", "release":
-		required = Admin
-	default:
-		s.write(w, http.StatusNotFound, "NOT_FOUND", "Unknown action", nil)
-		return
-	}
-	s.require(required, func(w http.ResponseWriter, r *http.Request) { s.action(w, r, action, op) })(w, r)
-}
-func (s *Server) action(w http.ResponseWriter, r *http.Request, action, op string) {
-	if action == "quiesce" || action == "release" {
-		s.write(w, http.StatusNotImplemented, "ACTION_NOT_IMPLEMENTED", "Quiesce/release UI execution is not implemented", nil)
-		return
-	}
-	var request ActionRequest
-	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			s.write(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON", nil)
-			return
-		}
-	}
-	if op == "preflight" {
-		out, err := s.preflight(r.Context(), action, request)
+	value, refresh, err := s.cached(r.Context(), r, "targets", func(ctx context.Context) (any, error) {
+		targets, err := s.repo.List(ctx)
 		if err != nil {
-			s.write(w, http.StatusUnprocessableEntity, "PREFLIGHT_REJECTED", safeError(string(out), err), nil)
+			return nil, err
+		}
+		result := make([]map[string]any, 0, len(targets))
+		for _, target := range targets {
+			result = append(result, targetResponse(target))
+		}
+		return result, nil
+	})
+	if err != nil {
+		s.repositoryError(w, err, refresh)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+func (s *Server) targetRoute(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) == 4 && parts[3] != "" {
+		target, err := url.PathUnescape(parts[3])
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "INVALID_TARGET", "Invalid target", Refresh{})
 			return
 		}
-		s.write(w, 200, "", "", map[string]any{"status": "preflight", "action": action, "details": string(out), "requires_acknowledgment": true})
+		value, refresh, err := s.cached(r.Context(), r, "target:"+target, func(ctx context.Context) (any, error) {
+			item, err := s.targetByID(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			return targetResponse(item), nil
+		})
+		if errors.Is(err, errTargetNotFound) {
+			s.writeError(w, http.StatusNotFound, "TARGET_NOT_FOUND", "Volume not found", refresh)
+			return
+		}
+		if err != nil {
+			s.repositoryError(w, err, refresh)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, value, nil, refresh)
 		return
 	}
-	if op == "" {
-		s.write(w, http.StatusBadRequest, "INVALID_ACTION", "Invalid action operation", nil)
+	if len(parts) == 5 && parts[3] != "" && parts[4] == "snapshots" {
+		target, err := url.PathUnescape(parts[3])
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "INVALID_TARGET", "Invalid target", Refresh{})
+			return
+		}
+		value, refresh, err := s.cached(r.Context(), r, "snapshots:"+target, func(ctx context.Context) (any, error) { return s.snapshotList(ctx, target) })
+		if errors.Is(err, errTargetNotFound) {
+			s.writeError(w, http.StatusNotFound, "TARGET_NOT_FOUND", "Volume not found", refresh)
+			return
+		}
+		if err != nil {
+			s.repositoryError(w, err, refresh)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, value, nil, refresh)
 		return
 	}
-	if !request.Acknowledged {
-		s.write(w, http.StatusBadRequest, "ACKNOWLEDGMENT_REQUIRED", "Checkbox acknowledgment is required", nil)
-		return
-	}
-	args, err := actionArgs(action, request)
-	if err != nil {
-		s.write(w, http.StatusBadRequest, "INVALID_ACTION", err.Error(), nil)
-		return
-	}
-	session, _ := r.Context().Value(sessionContextKey{}).(Session)
-	out, err := s.run(r.Context(), args...)
-	logAction(session.Subject, session.Role, action, request.Target, request.Node, request.Snapshot, out, err)
-	if err != nil {
-		s.write(w, http.StatusBadGateway, "ACTION_FAILED", safeError(string(out), err), map[string]any{"status": "failed", "action": action})
-		return
-	}
-	s.write(w, 200, "", "", map[string]any{"status": "completed", "action": action, "run_id": "", "job_id": "", "result": strings.TrimSpace(string(out))})
+	s.writeError(w, http.StatusNotFound, "NOT_FOUND", "API route not found", Refresh{})
 }
 
-func actionArgs(action string, request ActionRequest) ([]string, error) {
-	switch action {
-	case "backup":
-		args := []string{"backup", "now"}
-		if request.Node != "" {
-			args = append(args, "--node", request.Node)
-		}
-		if request.Target != "" {
-			args = append(args, "--target", request.Target)
-		}
-		return args, nil
-	case "restore":
-		if request.Target == "" || request.Node == "" {
-			return nil, errors.New("restore requires target and node")
-		}
-		args := []string{"restore", request.Target, "--node", request.Node}
-		if request.Snapshot != "" {
-			args = append(args, "--snapshot", request.Snapshot)
-		}
-		return args, nil
-	case "relabel":
-		if request.Target == "" || request.Node == "" {
-			return nil, errors.New("relabel requires target and node")
-		}
-		args := []string{"relabel", request.Target, "--node", request.Node}
-		for k, v := range request.Settings {
-			args = append(args, "--set", k+"="+v)
-		}
-		if request.Force != "" {
-			args = append(args, "--force")
-		}
-		return args, nil
-	case "forget":
-		if request.Target == "" {
-			return nil, errors.New("forget requires target")
-		}
-		return []string{"forget-target", request.Target, "--yes"}, nil
-	case "prune":
-		return []string{"prune"}, nil
-	default:
-		return nil, errors.New("unsupported action")
-	}
-}
+var errTargetNotFound = errors.New("target not found")
 
-func (s *Server) preflight(ctx context.Context, action string, request ActionRequest) ([]byte, error) {
-	args, err := actionArgs(action, request)
+func (s *Server) targetByID(ctx context.Context, id string) (repository.TargetInfo, error) {
+	targets, err := s.repo.List(ctx)
+	if err != nil {
+		return repository.TargetInfo{}, err
+	}
+	for _, target := range targets {
+		if target.Target == id {
+			return target, nil
+		}
+	}
+	return repository.TargetInfo{}, errTargetNotFound
+}
+func targetResponse(target repository.TargetInfo) map[string]any {
+	var retention any
+	if target.LastBackup != nil {
+		retention = target.Retention.String()
+	}
+	return map[string]any{"target": target.Target, "last_backup": utcPointer(target.LastBackup), "node": target.Node, "size_bytes": target.Size, "snapshot_count": target.SnapshotCount, "consistency": target.Consistency, "retention": retention, "stale": target.Stale, "duplicate": target.Duplicate, "active_copies": nil, "inactive_copies": nil}
+}
+func utcPointer(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	utc := value.UTC()
+	return &utc
+}
+func (s *Server) snapshotList(ctx context.Context, target string) (any, error) {
+	targetInfo, err := s.targetByID(ctx, target)
 	if err != nil {
 		return nil, err
 	}
-	switch action {
-	case "backup":
-		return []byte("backup now preflight: existing CLI options and active nodes will be validated at execution"), nil
-	case "restore":
-		args = append(args, "--dry-run")
-	case "prune":
-		return []byte("prune requires no CLI preflight"), nil
-	case "relabel", "forget":
-		return []byte("existing CLI preflight and safeguards are validated before execution"), nil
+	snapshots, err := s.repo.Snapshots(ctx, target)
+	if err != nil {
+		return nil, err
 	}
-	return s.run(ctx, args...)
+	result := make([]map[string]any, 0, len(snapshots))
+	for _, item := range snapshots {
+		result = append(result, snapshotResponse(item))
+	}
+	var retention any
+	if targetInfo.LastBackup != nil {
+		retention = targetInfo.Retention.String()
+	}
+	return map[string]any{"snapshots": result, "retention": retention}, nil
+}
+func snapshotResponse(item repository.SnapshotInfo) map[string]any {
+	var volumeCreated any
+	if item.VolumeCreated > 0 {
+		volumeCreated = time.Unix(item.VolumeCreated, 0).UTC()
+	}
+	return map[string]any{"id": item.ID, "time": item.Time.UTC(), "node": item.Node, "kind": item.Kind, "size_bytes": item.Size, "volume_created_at": volumeCreated, "tags": item.Labels, "retained": true, "retention": item.Retention.String(), "retention_reasons": nil, "retention_evaluated_at": nil}
+}
+func validUISnapshotID(id string) bool {
+	if len(id) < 8 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
-func logAction(subject, role, action, target, node, snapshot string, out []byte, err error) {
-	status := "completed"
+func (s *Server) snapshotRoute(w http.ResponseWriter, r *http.Request) {
+	id, err := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/v1/snapshots/"))
+	if err != nil || !validUISnapshotID(id) {
+		s.writeError(w, http.StatusBadRequest, "INVALID_SNAPSHOT_ID", "Invalid snapshot ID", Refresh{})
+		return
+	}
+	value, refresh, err := s.cached(r.Context(), r, "snapshot:"+id, func(ctx context.Context) (any, error) {
+		item, err := s.repo.SnapshotByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return snapshotResponse(item), nil
+	})
+	if errors.Is(err, repository.ErrSnapshotNotFound) {
+		s.writeError(w, http.StatusNotFound, "SNAPSHOT_NOT_FOUND", "Snapshot not found", refresh)
+		return
+	}
 	if err != nil {
-		status = "failed"
+		s.repositoryError(w, err, refresh)
+		return
 	}
-	logText := map[string]any{"component": "swarm-backup-ui", "audit": "write", "subject": subject, "role": role, "action": action, "target": target, "node": node, "snapshot": snapshot, "status": status}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+func (s *Server) nodes(w http.ResponseWriter, r *http.Request) {
+	value, refresh, err := s.cached(r.Context(), r, "nodes", func(ctx context.Context) (any, error) { return s.nodeData(ctx) })
 	if err != nil {
-		logText["error_class"] = "permanent"
+		s.repositoryError(w, err, refresh)
+		return
 	}
-	if outBytes := strings.TrimSpace(string(out)); outBytes != "" {
-		logText["result_preview"] = outBytes
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+
+type nodeResponse struct {
+	Node            string     `json:"node"`
+	LastHeartbeat   *time.Time `json:"last_heartbeat"`
+	LastAgentRun    *time.Time `json:"last_agent_run"`
+	DockerHealth    string     `json:"docker_health"`
+	ActiveTargets   []string   `json:"active_targets"`
+	InactiveTargets []string   `json:"inactive_targets"`
+	RecentFailures  []string   `json:"recent_failures"`
+}
+
+func (s *Server) nodeRoute(w http.ResponseWriter, r *http.Request) {
+	name, err := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"))
+	if err != nil || name == "" {
+		s.writeError(w, http.StatusBadRequest, "INVALID_NODE", "Invalid node", Refresh{})
+		return
 	}
-	b, _ := json.Marshal(logText)
-	println(string(b))
+	value, refresh, err := s.cached(r.Context(), r, "node:"+name, func(ctx context.Context) (any, error) {
+		all, err := s.nodeData(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, node := range all {
+			if node.Node == name {
+				return node, nil
+			}
+		}
+		return nil, errNodeNotFound
+	})
+	if errors.Is(err, errNodeNotFound) {
+		s.writeError(w, http.StatusNotFound, "NODE_NOT_FOUND", "Node not found in repository history", refresh)
+		return
+	}
+	if err != nil {
+		s.repositoryError(w, err, refresh)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+
+var errNodeNotFound = errors.New("node not found")
+
+func (s *Server) nodeData(ctx context.Context) ([]nodeResponse, error) {
+	names, err := s.repo.Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]nodeResponse, 0, len(names))
+	for _, name := range names {
+		result = append(result, nodeResponse{Node: name, DockerHealth: "unknown"})
+	}
+	return result, nil
+}
+func (s *Server) repositorySummary(w http.ResponseWriter, r *http.Request) {
+	value, refresh, err := s.cached(r.Context(), r, "repository", func(ctx context.Context) (any, error) { return s.repo.Summary(ctx) })
+	if err != nil {
+		s.repositoryError(w, err, refresh)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+func (s *Server) repositoryCheck(w http.ResponseWriter, r *http.Request) {
+	value := map[string]any{"status": "unknown", "last_check": nil, "detail": "No durable repository check history is stored by v1."}
+	s.writeJSON(w, http.StatusOK, value, nil, Refresh{RefreshedAt: s.now().UTC().Format(time.RFC3339), Source: "unavailable", Stale: false})
+}
+func (s *Server) repositoryError(w http.ResponseWriter, err error, refresh Refresh) {
+	if err == nil {
+		return
+	}
+	code := "REPOSITORY_UNAVAILABLE"
+	status := http.StatusBadGateway
+	if failure.Classify(err) == failure.Transient {
+		code = "REPOSITORY_TEMPORARILY_UNAVAILABLE"
+		status = http.StatusServiceUnavailable
+	}
+	refresh.Stale = true
+	s.writeError(w, status, code, "Repository query failed; details were withheld", refresh)
 }

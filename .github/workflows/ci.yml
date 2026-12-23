@@ -73,7 +73,7 @@ jobs:
           elif [ "${IMAGE_TARGET}" = "swarm-backup-manager" ]; then
             binaries="out/usr/local/bin/sb-manager"
           else
-            binaries="out/usr/local/bin/sb-ui out/usr/local/bin/sb"
+            binaries="out/usr/local/bin/sb-ui out/usr/local/bin/restic"
           fi
           for binary in ${binaries}; do
             machine="$(readelf -h "${binary}" | sed -n 's/.*Machine: *//p')"
@@ -88,6 +88,10 @@ jobs:
           fi
           if [ "${TARGET_ARCH}" = "amd64" ] && [ "${IMAGE_TARGET}" = "swarm-backup-manager" ]; then
             out/usr/local/bin/sb-manager --help
+          fi
+          if [ "${TARGET_ARCH}" = "amd64" ] && [ "${IMAGE_TARGET}" = "swarm-backup-ui" ]; then
+            out/usr/local/bin/sb-ui health
+            out/usr/local/bin/restic version
           fi
 
   publish:

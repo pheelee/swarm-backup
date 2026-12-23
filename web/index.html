@@ -5,12 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark light">
     <title>swarm-backup</title>
-    <script>
-      try {
-        const theme = localStorage.getItem('swarm-backup-theme');
-        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-      } catch (_) { /* System appearance remains active. */ }
-    </script>
+    <script src="/theme.js"></script>
     <link rel="stylesheet" href="/app.css">
   </head>
   <body>
@@ -34,6 +29,7 @@
           <div class="top-actions">
             <label class="theme-control"><span class="theme-icon" data-icon="theme"></span><span class="sr-only">Appearance</span><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
             <button type="button" class="refresh-button" id="refresh"><span data-icon="refresh"></span><span>Refresh</span></button>
+            <form action="/auth/logout" method="post"><button type="submit" class="logout-button">Log out</button></form>
           </div>
         </header>
         <div class="page">

@@ -1,66 +1,651 @@
 package ui
 
 import (
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/pheelee/swarm-backup/internal/config"
+	"github.com/pheelee/swarm-backup/internal/repository"
+	"github.com/pheelee/swarm-backup/internal/snapshot"
+	"golang.org/x/oauth2"
 )
 
-func testServer() *Server {
-	return &Server{sessions: map[string]Session{}, cache: map[string]CacheEntry{}}
+func testServer(t *testing.T, repo ReadRepository, oidc OIDCClient, now func() time.Time) *Server {
+	t.Helper()
+	server, err := newServer(Config{Address: ":8080", RoleClaim: "roles", CacheTTL: time.Minute, MaxCacheEntries: 3, CookieSecure: true}, repo, oidc, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server
 }
 
-func TestRequiresAuthentication(t *testing.T) {
-	s := testServer()
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d", w.Code)
+func addSession(s *Server, id string, role Role, expires time.Time) {
+	s.sessionMu.Lock()
+	s.sessions[id] = Session{Subject: "user-123", Role: role, Expires: expires}
+	s.sessionMu.Unlock()
+}
+func withSession(req *http.Request, id string) *http.Request {
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: id})
+	return req
+}
+func decodeEnvelope(t *testing.T, response *httptest.ResponseRecorder) envelope {
+	t.Helper()
+	var body envelope
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, response.Body.String())
+	}
+	return body
+}
+func serve(s *Server, method, path, session string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, nil)
+	if session != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+	}
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	return response
+}
+
+func TestUnauthenticatedAPIIsDeniedAndHasStableEnvelope(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	response := serve(s, http.MethodGet, "/api/v1/status", "")
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	body := decodeEnvelope(t, response)
+	if body.Error == nil || body.Error.Code != "UNAUTHENTICATED" || body.Data != nil || body.Refresh.RefreshedAt == "" {
+		t.Fatalf("unexpected error envelope: %+v", body)
 	}
 }
 
-func TestRoleMatrix(t *testing.T) {
-	if !roleAllowed(Operator, Viewer) || !roleAllowed(Admin, Viewer) || roleAllowed(Viewer, Operator) {
-		t.Fatal("unexpected role matrix")
+func TestLogoutInvalidatesSessionAndShowsSignedOutPage(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	req := withSession(httptest.NewRequest(http.MethodPost, "/auth/logout", nil), "viewer")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/auth/signed-out" {
+		t.Fatalf("logout response=%d %q", response.Code, response.Header().Get("Location"))
 	}
-	if roleAllowed(Operator, Admin) {
-		t.Fatal("Operator allowed Admin")
+	if _, ok := s.sessions["viewer"]; ok {
+		t.Fatal("logout retained session")
 	}
-}
-
-func TestAuthenticatedViewerCanRead(t *testing.T) {
-	s := testServer()
-	s.sessions["test"] = Session{Subject: "u1", Role: string(Viewer), Expires: time.Now().Add(time.Hour)}
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil)
-	r.AddCookie(&http.Cookie{Name: actionCookie, Value: "test"})
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	page := httptest.NewRecorder()
+	s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/auth/signed-out", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Signed out") {
+		t.Fatalf("signed-out page: %d %s", page.Code, page.Body.String())
 	}
 }
 
-func TestRoleFromClaims(t *testing.T) {
-	claims := map[string]any{"roles": []any{"Viewer", "Operator"}}
-	if got := roleFromClaims(claims, "roles"); got != "Operator" {
-		t.Fatalf("role = %q", got)
-	}
-	claims["roles"] = []string{"Admin"}
-	if got := roleFromClaims(claims, "roles"); got != "Admin" {
-		t.Fatalf("role = %q", got)
+func TestStaticFrontendRequiresLogin(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	response := serve(s, http.MethodGet, "/", "")
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/auth/login" {
+		t.Fatalf("status=%d location=%q", response.Code, response.Header().Get("Location"))
 	}
 }
 
-func TestViewerCannotWrite(t *testing.T) {
-	s := testServer()
-	s.sessions["test"] = Session{Subject: "u1", Role: string(Viewer), Expires: time.Now().Add(time.Hour)}
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/actions/backup", nil)
-	r.AddCookie(&http.Cookie{Name: actionCookie, Value: "test"})
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("status = %d", w.Code)
+func TestAuthenticatedFrontendServesSelfHostedAssetsOnly(t *testing.T) {
+	t.Setenv("SB_UI_WEB_DIR", "../../web")
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	for _, path := range []string{"/", "/app.js", "/app.css", "/theme.js"} {
+		response := serve(s, http.MethodGet, path, "viewer")
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", path, response.Code)
+		}
 	}
+	response := serve(s, http.MethodGet, "/secret.txt", "viewer")
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("unlisted asset status=%d", response.Code)
+	}
+}
+
+func TestReadAPIsFormatRepositoryData(t *testing.T) {
+	now := time.Date(2026, 12, 21, 5, 0, 0, 0, time.UTC)
+	target := repository.TargetInfo{Target: "volume:db", LastBackup: timePtr(now.Add(-time.Hour)), Node: "worker-1", Size: 1234, SnapshotCount: 2, Consistency: config.ConsistencyCrash, Retention: config.Retention{Daily: 7, Weekly: 4}, Stale: false}
+	backup := repository.SnapshotInfo{ID: "a1b2c3d4", Time: now.Add(-time.Hour), Node: "worker-1", Kind: snapshot.KindBackup, Size: 1234, VolumeCreated: now.Add(-24 * time.Hour).Unix(), Retention: config.Retention{Daily: 7, Weekly: 4}, Labels: map[string]string{"backup.enable": "true"}}
+	safety := repository.SnapshotInfo{ID: "e5f6a7b8", Time: now, Node: "worker-1", Kind: snapshot.KindSafety, Size: 50, VolumeCreated: backup.VolumeCreated, Retention: backup.Retention}
+	repo := &fakeRepository{targets: []repository.TargetInfo{target}, snapshots: map[string][]repository.SnapshotInfo{"volume:db": {safety, backup}}, summary: RepositorySummary{ID: "repo-id", SizeBytes: 1500}}
+	s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+	addSession(s, "viewer", Viewer, now.Add(time.Hour))
+	tests := []struct {
+		path  string
+		check func(*testing.T, envelope)
+	}{
+		{path: "/api/v1/status", check: func(t *testing.T, b envelope) {
+			item := b.Data.(map[string]any)
+			if item["targets"] != float64(1) || item["snapshot_count"] != float64(2) || item["stale"] != float64(0) || item["repository_size_bytes"] != float64(1500) {
+				t.Fatalf("status=%+v", item)
+			}
+		}},
+		{path: "/api/v1/targets", check: func(t *testing.T, b envelope) {
+			items, ok := b.Data.([]any)
+			if !ok || len(items) != 1 {
+				t.Fatalf("targets=%#v", b.Data)
+			}
+			item := items[0].(map[string]any)
+			if item["retention"] != "7/4" || item["size_bytes"] != float64(1234) {
+				t.Fatalf("target=%+v", item)
+			}
+		}},
+		{path: "/api/v1/targets/volume%3Adb", check: func(t *testing.T, b envelope) {
+			item := b.Data.(map[string]any)
+			if item["target"] != "volume:db" {
+				t.Fatalf("target=%+v", item)
+			}
+		}},
+		{path: "/api/v1/targets/volume%3Adb/snapshots", check: func(t *testing.T, b envelope) {
+			data := b.Data.(map[string]any)
+			items := data["snapshots"].([]any)
+			if len(items) != 2 || data["retention"] != "7/4" {
+				t.Fatalf("snapshots=%+v", b.Data)
+			}
+			item := items[0].(map[string]any)
+			if item["id"] != "e5f6a7b8" || item["retained"] != true || item["retention_reasons"] != nil {
+				t.Fatalf("snapshot=%+v", item)
+			}
+		}},
+		{path: "/api/v1/snapshots/a1b2c3d4", check: func(t *testing.T, b envelope) {
+			item := b.Data.(map[string]any)
+			if item["id"] != "a1b2c3d4" || item["retention"] != "7/4" {
+				t.Fatalf("snapshot=%+v", item)
+			}
+		}},
+		{path: "/api/v1/repository", check: func(t *testing.T, b envelope) {
+			item := b.Data.(map[string]any)
+			if item["id"] != "repo-id" || item["size_bytes"] != float64(1500) {
+				t.Fatalf("summary=%+v", item)
+			}
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.path, func(t *testing.T) {
+			response := serve(s, http.MethodGet, test.path, "viewer")
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			body := decodeEnvelope(t, response)
+			if body.Error != nil || body.Refresh.RefreshedAt == "" {
+				t.Fatalf("envelope=%+v", body)
+			}
+			test.check(t, body)
+		})
+	}
+}
+
+func TestRepositoryCheckAndNodesMarkUnobservedDataUnknown(t *testing.T) {
+	repo := &fakeRepository{targets: []repository.TargetInfo{{Target: "volume:db", Node: "worker-1", LastBackup: timePtr(time.Now())}}}
+	s := testServer(t, repo, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	response := serve(s, http.MethodGet, "/api/v1/repository/check", "viewer")
+	body := decodeEnvelope(t, response)
+	if response.Code != http.StatusOK || body.Data.(map[string]any)["status"] != "unknown" || body.Refresh.Source != "unavailable" {
+		t.Fatalf("check response=%s", response.Body.String())
+	}
+	response = serve(s, http.MethodGet, "/api/v1/nodes", "viewer")
+	body = decodeEnvelope(t, response)
+	nodes := body.Data.([]any)
+	node := nodes[0].(map[string]any)
+	if response.Code != http.StatusOK || node["docker_health"] != "unknown" || node["last_heartbeat"] != nil || node["last_agent_run"] != nil {
+		t.Fatalf("node incorrectly inferred health: %+v", node)
+	}
+	detail := serve(s, http.MethodGet, "/api/v1/nodes/worker-1", "viewer")
+	if detail.Code != http.StatusOK || decodeEnvelope(t, detail).Data.(map[string]any)["node"] != "worker-1" {
+		t.Fatalf("node detail=%s", detail.Body.String())
+	}
+}
+
+func TestReadCacheRefreshAndStaleBehavior(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	repo := &fakeRepository{targets: []repository.TargetInfo{{Target: "volume:db"}}}
+	s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+	addSession(s, "viewer", Viewer, now.Add(time.Hour))
+	get := func(path string) envelope {
+		response := serve(s, http.MethodGet, path, "viewer")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		return decodeEnvelope(t, response)
+	}
+	first := get("/api/v1/targets")
+	if first.Refresh.Source != "repository" || repo.listCalls != 1 {
+		t.Fatalf("first=%+v calls=%d", first.Refresh, repo.listCalls)
+	}
+	second := get("/api/v1/targets")
+	if second.Refresh.Source != "cache" || second.Refresh.Stale || repo.listCalls != 1 {
+		t.Fatalf("second=%+v calls=%d", second.Refresh, repo.listCalls)
+	}
+	now = now.Add(2 * time.Minute)
+	stale := get("/api/v1/targets")
+	if stale.Refresh.Source != "cache" || !stale.Refresh.Stale || repo.listCalls != 1 {
+		t.Fatalf("stale=%+v calls=%d", stale.Refresh, repo.listCalls)
+	}
+	fresh := get("/api/v1/targets?refresh=1")
+	if fresh.Refresh.Source != "repository" || fresh.Refresh.Stale || repo.listCalls != 2 {
+		t.Fatalf("fresh=%+v calls=%d", fresh.Refresh, repo.listCalls)
+	}
+}
+
+func TestExplicitRefreshFailureKeepsOldCacheAndMarksItStale(t *testing.T) {
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	repo := &fakeRepository{targets: []repository.TargetInfo{{Target: "volume:db"}}}
+	s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+	addSession(s, "viewer", Viewer, now.Add(time.Hour))
+	if response := serve(s, http.MethodGet, "/api/v1/targets", "viewer"); response.Code != http.StatusOK {
+		t.Fatalf("initial query status=%d", response.Code)
+	}
+	refreshedAt := s.cache["targets"].RefreshedAt
+	repo.listErr = errors.New("upstream failure includes TOPSECRET")
+	now = now.Add(time.Minute)
+	response := serve(s, http.MethodGet, "/api/v1/targets?refresh=1", "viewer")
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	body := decodeEnvelope(t, response)
+	if !body.Refresh.Stale || body.Refresh.Source != "cache" || body.Refresh.RefreshedAt != refreshedAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("stale metadata=%+v", body.Refresh)
+	}
+	if strings.Contains(response.Body.String(), "TOPSECRET") {
+		t.Fatalf("refresh error leaked: %s", response.Body.String())
+	}
+	if len(s.cache) != 1 {
+		t.Fatalf("failed refresh discarded cache: entries=%d", len(s.cache))
+	}
+}
+
+func TestRepositoryFailureIsRedacted(t *testing.T) {
+	repo := &fakeRepository{listErr: errors.New("request failed with access key TOPSECRET")}
+	s := testServer(t, repo, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	response := serve(s, http.MethodGet, "/api/v1/targets?refresh=1", "viewer")
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status=%d", response.Code)
+	}
+	if strings.Contains(response.Body.String(), "TOPSECRET") || strings.Contains(response.Body.String(), "access key") {
+		t.Fatalf("repository error leaked: %s", response.Body.String())
+	}
+	body := decodeEnvelope(t, response)
+	if body.Error == nil || body.Error.Code != "REPOSITORY_UNAVAILABLE" {
+		t.Fatalf("error=%+v", body.Error)
+	}
+}
+
+func TestCacheIsBounded(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	for i := 0; i < 5; i++ {
+		key := string(rune('a' + i))
+		if _, _, err := s.cached(context.Background(), request, key, func(context.Context) (any, error) { return key, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.cache) > s.config.MaxCacheEntries {
+		t.Fatalf("cache size=%d", len(s.cache))
+	}
+}
+
+func TestResticEnvironmentDoesNotInheritCredentials(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "ambient-access-secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret-key")
+	t.Setenv("RESTIC_REPOSITORY", "file:///private/repository")
+	values := strings.Join(resticEnvironment(), "\n")
+	for _, forbidden := range []string{"ambient-access-secret", "ambient-secret-key", "private/repository", "RESTIC_REPOSITORY"} {
+		if strings.Contains(values, forbidden) {
+			t.Fatalf("restic environment inherited %q: %s", forbidden, values)
+		}
+	}
+}
+
+func TestOIDCURLValidation(t *testing.T) {
+	for _, value := range []string{"https://identity.example/issuer", "http://localhost:9000/issuer", "http://127.0.0.1:9000/callback"} {
+		if err := validateOIDCURL(value, true); err != nil {
+			t.Errorf("validateOIDCURL(%q): %v", value, err)
+		}
+	}
+	for _, value := range []string{"http://identity.example/issuer", "https://user:pass@identity.example/issuer", "//identity.example/issuer", "https://identity.example/callback#fragment"} {
+		if err := validateOIDCURL(value, false); err == nil {
+			t.Errorf("validateOIDCURL(%q) accepted unsafe URL", value)
+		}
+	}
+}
+
+func TestOIDCAuthCodeUsesNonceAndS256PKCE(t *testing.T) {
+	client := &oidcClient{oauth: &oauth2.Config{ClientID: "client-id", RedirectURL: "https://ui.example/auth/callback", Endpoint: oauth2.Endpoint{AuthURL: "https://idp.example/authorize"}}}
+	verifier, nonce := "high-entropy-pkce-verifier", "login-nonce"
+	authURL, err := url.Parse(client.AuthCodeURL("state-value", nonce, verifier))
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := authURL.Query()
+	digest := sha256.Sum256([]byte(verifier))
+	wantChallenge := base64.RawURLEncoding.EncodeToString(digest[:])
+	if query.Get("state") != "state-value" || query.Get("nonce") != nonce || query.Get("code_challenge_method") != "S256" || query.Get("code_challenge") != wantChallenge {
+		t.Fatalf("unsafe authorization request: %s", authURL)
+	}
+}
+
+func TestOIDCClientVerifiesSignatureIssuerAudienceExpiryAndNonce(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := ""
+	tokens := map[string]string{}
+	var codeVerifier string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "authorization_endpoint": issuer + "/authorize", "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys", "response_types_supported": []string{"code"}, "subject_types_supported": []string{"public"}, "id_token_signing_alg_values_supported": []string{"RS256"}})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{"kty": "RSA", "kid": "test-key", "use": "sig", "alg": "RS256", "n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()), "e": "AQAB"}}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		codeVerifier = r.Form.Get("code_verifier")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "access", "token_type": "Bearer", "expires_in": 3600, "id_token": tokens[r.Form.Get("code")]})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	issuer = server.URL
+	oidcProvider, err := oidc.NewProvider(context.Background(), issuer)
+	if err != nil {
+		t.Fatalf("OIDC discovery: %v", err)
+	}
+	oauth := &oauth2.Config{ClientID: "client-id", ClientSecret: "client-secret", RedirectURL: "http://client.example/callback", Endpoint: oidcProvider.Endpoint(), Scopes: []string{oidc.ScopeOpenID}}
+	client := &oidcClient{provider: oidcProvider, oauth: oauth}
+	nonce, verifier := "nonce-value", "a-pkce-verifier-value"
+	goodClaims := map[string]any{"iss": issuer, "sub": "subject-1", "aud": "client-id", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "nonce": nonce, "roles": []string{"Viewer"}}
+	tokens["valid"], err = signIDToken(key, goodClaims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := client.Exchange(context.Background(), "valid", nonce, verifier)
+	if err != nil {
+		t.Fatalf("valid token rejected: %v", err)
+	}
+	if identity.Subject != "subject-1" || roleFromClaims(identity.Claims, "roles") != Viewer || codeVerifier != verifier {
+		t.Fatalf("unexpected identity or PKCE exchange: %+v verifier=%q", identity, codeVerifier)
+	}
+
+	cases := []struct {
+		name   string
+		claims map[string]any
+		signer *rsa.PrivateKey
+	}{
+		{name: "wrong issuer", claims: map[string]any{"iss": "https://wrong.example", "sub": "subject-1", "aud": "client-id", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "nonce": nonce}},
+		{name: "wrong audience", claims: map[string]any{"iss": issuer, "sub": "subject-1", "aud": "other-client", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "nonce": nonce}},
+		{name: "wrong nonce", claims: map[string]any{"iss": issuer, "sub": "subject-1", "aud": "client-id", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "nonce": "wrong"}},
+		{name: "expired", claims: map[string]any{"iss": issuer, "sub": "subject-1", "aud": "client-id", "iat": time.Now().Add(-2 * time.Hour).Unix(), "exp": time.Now().Add(-time.Hour).Unix(), "nonce": nonce}},
+		{name: "bad signature", claims: map[string]any{"iss": issuer, "sub": "subject-1", "aud": "client-id", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "nonce": nonce}, signer: otherKey},
+	}
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			signer := tc.signer
+			if signer == nil {
+				signer = key
+			}
+			code := fmt.Sprintf("case-%d", index)
+			tokens[code], err = signIDToken(signer, tc.claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Exchange(context.Background(), code, nonce, verifier); err == nil {
+				t.Fatal("invalid ID token was accepted")
+			}
+		})
+	}
+}
+
+func signIDToken(key *rsa.PrivateKey, claims map[string]any) (string, error) {
+	header, err := json.Marshal(map[string]string{"alg": "RS256", "kid": "test-key", "typ": "JWT"})
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	digest := sha256.Sum256([]byte(unsigned))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", err
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(signature), nil
+}
+
+func TestOIDCLoginStateNonceAndRoleFlow(t *testing.T) {
+	now := time.Now().UTC()
+	idp := &fakeOIDC{identity: Identity{Subject: "sub-1", Claims: map[string]any{"roles": []any{"Viewer"}}, Expires: now.Add(time.Hour)}}
+	s := testServer(t, &fakeRepository{}, idp, func() time.Time { return now })
+	login := httptest.NewRecorder()
+	s.Handler().ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	if login.Code != http.StatusFound {
+		t.Fatalf("login status=%d", login.Code)
+	}
+	authURL, err := url.Parse(login.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, nonce := authURL.Query().Get("state"), authURL.Query().Get("nonce")
+	if state == "" || nonce == "" || authURL.Query().Get("code_challenge") == "" {
+		t.Fatalf("missing OIDC protections in %s", authURL)
+	}
+	var stateCookie *http.Cookie
+	for _, cookie := range login.Result().Cookies() {
+		if cookie.Name == stateCookieName {
+			stateCookie = cookie
+		}
+	}
+	if stateCookie == nil || !stateCookie.HttpOnly || !stateCookie.Secure || stateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unsafe state cookie: %+v", stateCookie)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+url.QueryEscape(state)+"&code=valid-code", nil)
+	request.AddCookie(stateCookie)
+	callback := httptest.NewRecorder()
+	s.Handler().ServeHTTP(callback, request)
+	if callback.Code != http.StatusSeeOther {
+		t.Fatalf("callback status=%d body=%s", callback.Code, callback.Body.String())
+	}
+	if idp.lastNonce != nonce || idp.lastVerifier == "" {
+		t.Fatal("nonce or PKCE verifier was not checked/passed")
+	}
+	var sessionCookie *http.Cookie
+	for _, cookie := range callback.Result().Cookies() {
+		if cookie.Name == sessionCookieName {
+			sessionCookie = cookie
+		}
+	}
+	if sessionCookie == nil || !sessionCookie.HttpOnly || !sessionCookie.Secure {
+		t.Fatalf("unsafe session cookie: %+v", sessionCookie)
+	}
+	read := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/targets", nil)
+	req.AddCookie(sessionCookie)
+	s.Handler().ServeHTTP(read, req)
+	if read.Code != http.StatusOK {
+		t.Fatalf("authenticated GET status=%d body=%s", read.Code, read.Body.String())
+	}
+}
+
+func TestOIDCStateMismatchCannotCreateSession(t *testing.T) {
+	idp := &fakeOIDC{identity: Identity{Subject: "sub-1", Claims: map[string]any{"roles": "Admin"}, Expires: time.Now().Add(time.Hour)}}
+	s := testServer(t, &fakeRepository{}, idp, time.Now)
+	login := httptest.NewRecorder()
+	s.Handler().ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	var stateCookie *http.Cookie
+	for _, cookie := range login.Result().Cookies() {
+		if cookie.Name == stateCookieName {
+			stateCookie = cookie
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/auth/callback?state=attacker&code=valid", nil)
+	req.AddCookie(stateCookie)
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusBadRequest || idp.exchangeCalls != 0 || len(s.sessions) != 0 {
+		t.Fatalf("state mismatch accepted: status=%d exchanges=%d", response.Code, idp.exchangeCalls)
+	}
+}
+
+func TestMissingRoleAndExpiredSessionAreDenied(t *testing.T) {
+	idp := &fakeOIDC{identity: Identity{Subject: "no-role", Claims: map[string]any{"roles": "Member"}, Expires: time.Now().Add(time.Hour)}}
+	s := testServer(t, &fakeRepository{}, idp, time.Now)
+	login := httptest.NewRecorder()
+	s.Handler().ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	auth, _ := url.Parse(login.Header().Get("Location"))
+	stateCookie := login.Result().Cookies()[0]
+	req := httptest.NewRequest(http.MethodGet, "/auth/callback?state="+url.QueryEscape(auth.Query().Get("state"))+"&code=valid", nil)
+	req.AddCookie(stateCookie)
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden || len(s.sessions) != 0 {
+		t.Fatalf("missing role accepted: status=%d", response.Code)
+	}
+	addSession(s, "expired", Viewer, time.Now().Add(-time.Second))
+	response = httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/targets", nil), "expired"))
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("expired session status=%d", response.Code)
+	}
+}
+
+func TestInvalidSnapshotIDIsRejectedBeforeRepositoryQuery(t *testing.T) {
+	repo := &fakeRepository{}
+	s := testServer(t, repo, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	response := serve(s, http.MethodGet, "/api/v1/snapshots/not-an-id", "viewer")
+	if response.Code != http.StatusBadRequest || repo.snapshotCalls != 0 {
+		t.Fatalf("status=%d queries=%d", response.Code, repo.snapshotCalls)
+	}
+}
+
+func TestNoWriteRoutesAreExposed(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	addSession(s, "admin", Admin, time.Now().Add(time.Hour))
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		response := httptest.NewRecorder()
+		s.Handler().ServeHTTP(response, withSession(httptest.NewRequest(method, "/api/v1/actions/backup", nil), "admin"))
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("%s write route status=%d", method, response.Code)
+		}
+	}
+}
+
+func timePtr(value time.Time) *time.Time { return &value }
+
+type fakeOIDC struct {
+	identity                Identity
+	exchangeCalls           int
+	lastNonce, lastVerifier string
+	err                     error
+}
+
+func (f *fakeOIDC) AuthCodeURL(state, nonce, verifier string) string {
+	values := url.Values{"state": {state}, "nonce": {nonce}, "code_challenge": {verifier}, "code_challenge_method": {"S256"}}
+	return "https://idp.example/authorize?" + values.Encode()
+}
+func (f *fakeOIDC) Exchange(_ context.Context, code, nonce, verifier string) (Identity, error) {
+	f.exchangeCalls++
+	f.lastNonce = nonce
+	f.lastVerifier = verifier
+	if code == "" || nonce == "" || verifier == "" {
+		return Identity{}, errors.New("missing proof")
+	}
+	return f.identity, f.err
+}
+
+type fakeRepository struct {
+	mu                                     sync.Mutex
+	targets                                []repository.TargetInfo
+	snapshots                              map[string][]repository.SnapshotInfo
+	summary                                RepositorySummary
+	listErr, snapshotErr, summaryErr       error
+	listCalls, snapshotCalls, summaryCalls int
+}
+
+func (f *fakeRepository) List(context.Context) ([]repository.TargetInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]repository.TargetInfo(nil), f.targets...), nil
+}
+func (f *fakeRepository) Nodes(context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	seen := map[string]struct{}{}
+	for _, target := range f.targets {
+		if target.Node != "" {
+			seen[target.Node] = struct{}{}
+		}
+	}
+	for _, items := range f.snapshots {
+		for _, item := range items {
+			if item.Node != "" {
+				seen[item.Node] = struct{}{}
+			}
+		}
+	}
+	result := make([]string, 0, len(seen))
+	for node := range seen {
+		result = append(result, node)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func (f *fakeRepository) Snapshots(_ context.Context, target string) ([]repository.SnapshotInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapshotCalls++
+	if f.snapshotErr != nil {
+		return nil, f.snapshotErr
+	}
+	return append([]repository.SnapshotInfo(nil), f.snapshots[target]...), nil
+}
+func (f *fakeRepository) SnapshotByID(_ context.Context, id string) (repository.SnapshotInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, items := range f.snapshots {
+		for _, item := range items {
+			if item.ID == id {
+				return item, nil
+			}
+		}
+	}
+	return repository.SnapshotInfo{}, repository.ErrSnapshotNotFound
+}
+func (f *fakeRepository) Summary(context.Context) (RepositorySummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.summaryCalls++
+	if f.summaryErr != nil {
+		return RepositorySummary{}, f.summaryErr
+	}
+	return f.summary, nil
 }

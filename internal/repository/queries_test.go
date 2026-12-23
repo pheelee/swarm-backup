@@ -31,6 +31,7 @@ func TestSnapshotsListsTargetHistoryNewestFirst(t *testing.T) {
 	if len(result) != 2 || result[0].ID != "safety" || result[0].Size != 25 ||
 		result[0].Kind != snapshot.KindSafety || result[1].ID != "backup" ||
 		result[1].Size != 100 || result[1].VolumeCreated != 1 ||
+		result[1].Retention != (config.Retention{Daily: 7, Weekly: 4}) ||
 		result[1].Labels["backup.enable"] != "true" {
 		t.Fatalf("unexpected target snapshots: %+v", result)
 	}
@@ -68,7 +69,8 @@ func TestListCombinesLatestBackupStaleAndDuplicateStatus(t *testing.T) {
 		t.Fatalf("got %d targets, want 3: %+v", len(result), result)
 	}
 	if result[0].Target != "volume:db" || result[0].SnapshotCount != 2 ||
-		result[0].Node != "node-a" || result[0].Size != 100 || result[0].Stale {
+		result[0].Node != "node-a" || result[0].Size != 100 || result[0].Stale ||
+		result[0].Retention != (config.Retention{Daily: 7, Weekly: 4}) {
 		t.Fatalf("incorrect db listing: %+v", result[0])
 	}
 	if result[1].Target != "volume:dup" || !result[1].Duplicate || result[1].Stale {

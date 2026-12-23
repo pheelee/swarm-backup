@@ -46,12 +46,15 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .theme-control select { min-width: 66px; padding: 0; border: 0; color: var(--text); background: transparent; font-size: 12px; cursor: pointer; }
 .refresh-button { color: var(--text); font-size: 12px; font-weight: 550; }
 .refresh-button:hover, .theme-control:hover { background: var(--hover); }
+.logout-button { height: 35px; padding: 0 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--muted); box-shadow: var(--shadow); font-size: 12px; }
+.logout-button:hover { background: var(--hover); color: var(--text); }
 .page { max-width: 1500px; margin: 0 auto; padding: 39px 38px 70px; }
 .page-heading { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 29px; }
 .eyebrow { color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .12em; }
 h1 { margin: 5px 0 4px; font-size: 25px; line-height: 1.25; letter-spacing: -.035em; font-weight: 650; }
 .page-heading p { margin: 0; color: var(--muted); font-size: 13px; }
 .updated { color: var(--subtle); font-size: 11px; white-space: nowrap; }
+.updated.stale { color: var(--warn); font-weight: 600; }
 .preview-notice { display: flex; align-items: center; gap: 7px; margin: 0 0 20px; color: var(--muted); font-size: 12px; }
 .preview-notice[hidden] { display: none; }
 .preview-notice svg { width: 15px; height: 15px; color: var(--accent); }

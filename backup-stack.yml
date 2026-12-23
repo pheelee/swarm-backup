@@ -107,15 +107,14 @@ services:
       swarm-backup.component: ui
     environment:
       SB_CONFIG_FILE: /run/configs/swarm-backup.env
-      SB_UI_ADDRESS: :8080
+      SB_UI_ADDRESS: "0.0.0.0:8080"
       SB_OIDC_ISSUER: ${SB_OIDC_ISSUER:?set SB_OIDC_ISSUER}
       SB_OIDC_CLIENT_ID: ${SB_OIDC_CLIENT_ID:?set SB_OIDC_CLIENT_ID}
       SB_OIDC_REDIRECT_URL: ${SB_OIDC_REDIRECT_URL:?set SB_OIDC_REDIRECT_URL}
       SB_OIDC_ROLE_CLAIM: ${SB_OIDC_ROLE_CLAIM:-roles}
       SB_OIDC_CLIENT_SECRET_FILE: /run/secrets/sb_oidc_client_secret
-      SB_UI_SB_BINARY: /usr/local/bin/sb
       SB_UI_WEB_DIR: /opt/swarm-backup-ui
-      XDG_CACHE_HOME: /cache
+      XDG_CACHE_HOME: /tmp/cache
     configs:
       - source: runtime_env
         target: /run/configs/swarm-backup.env
@@ -124,23 +123,13 @@ services:
       - sb_s3_access_key
       - sb_s3_secret_key
       - sb_oidc_client_secret
-      - sb_manager_token
     volumes:
-      - type: bind
-        source: /var/run/docker.sock
-        target: /var/run/docker.sock
-        read_only: false
-      - type: volume
-        source: cache
-        target: /cache
-        volume:
-          nocopy: true
       - type: tmpfs
         target: /tmp
         tmpfs:
           size: 67108864
+          mode: 1777
     networks:
-      - control
       - s3
     read_only: true
     cap_drop:

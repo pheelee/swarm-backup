@@ -19,6 +19,10 @@ const formatTime = value => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? display(value) : escapeHTML(date.toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}));
 };
+const formatUTC = value => {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'unknown time' : `${date.toLocaleString(undefined, {timeZone:'UTC'})} UTC`;
+};
 const content = document.querySelector('#content');
 const previewNotice = document.querySelector('#preview-notice');
 const themeSelect = document.querySelector('#theme-select');
@@ -46,12 +50,17 @@ try { applyTheme(localStorage.getItem('swarm-backup-theme') || 'system'); } catc
 themeSelect.addEventListener('change', event => applyTheme(event.target.value));
 document.querySelectorAll('[data-icon]').forEach(element => { element.innerHTML = svg(element.dataset.icon); });
 
-async function load(path) {
+async function load(path, forceRefresh = false) {
+  if (forceRefresh) path += `${path.includes('?') ? '&' : '?'}refresh=1`;
   const response = await fetch(path, {credentials: 'same-origin', headers: {Accept: 'application/json'}});
   const type = response.headers.get('content-type') || '';
   if (!type.includes('application/json')) throw new Error('This view is not available yet.');
   const body = await response.json();
-  if (!response.ok) throw new Error(body.error?.message || 'Unable to load this view.');
+  if (!response.ok) {
+    const error = new Error(body.error?.message || 'Unable to load this view.');
+    error.refresh = body.refresh;
+    throw error;
+  }
   return body;
 }
 function items(data, key) {
@@ -133,10 +142,11 @@ function renderVolumeTimeline() {
 function showError(message) {
   content.innerHTML = `<div class="panel"><div class="error-state"><strong>Unable to load this view</strong>${escapeHTML(message)}<p class="empty-note">Check your connection or try refreshing.</p></div></div>`;
 }
-async function view(name) {
+async function view(name, forceRefresh = false) {
   if (!labels[name]) return;
   currentView = name;
   const sequence = ++requestSequence;
+  const previousContent = content.innerHTML;
   const [eyebrow, defaultTitle, description] = labels[name];
   const title = name === 'volume' ? selectedVolume : defaultTitle;
   document.querySelector('#page-eyebrow').textContent = eyebrow;
@@ -148,20 +158,23 @@ async function view(name) {
     button.classList.toggle('active', active);
     if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
   });
-  content.innerHTML = '<div class="panel"><div class="loading">Loading…</div></div>';
-  previewNotice.hidden = true;
-  document.querySelector('#last-updated').textContent = '';
+  const keepPreviousView = forceRefresh && previousContent && !previousContent.includes('loading');
+  if (!keepPreviousView) {
+    content.innerHTML = '<div class="panel"><div class="loading">Loading…</div></div>';
+    previewNotice.hidden = true;
+    document.querySelector('#last-updated').textContent = '';
+  }
   try {
     let body;
     let rendered;
     if (name === 'dashboard') {
-      const responses = await Promise.allSettled([load('/api/v1/status'), load('/api/v1/targets')]);
-      if (responses.every(result => result.status === 'rejected')) throw responses[0].reason;
+      const responses = await Promise.allSettled([load('/api/v1/status', forceRefresh), load('/api/v1/targets', forceRefresh)]);
+      if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
       body = responses.find(result => result.status === 'fulfilled')?.value;
       rendered = dashboard(responses[0].value, responses[1].value);
     } else {
       const path = name === 'volume' ? `/api/v1/targets/${encodeURIComponent(selectedVolume)}/snapshots` : name === 'targets' ? '/api/v1/targets' : `/api/v1/${name}`;
-      body = await load(path);
+      body = await load(path, forceRefresh);
       if (sequence !== requestSequence) return;
       if (name === 'targets') rendered = panel('All volumes', 'Select a volume to review its policy and backup timeline.', targetTable(items(body.data, 'targets')));
       if (name === 'volume') {
@@ -176,13 +189,27 @@ async function view(name) {
     if (sequence !== requestSequence) return;
     content.innerHTML = rendered;
     previewNotice.hidden = body?.refresh?.source !== 'mock';
-    if (body?.refresh?.refreshed_at) document.querySelector('#last-updated').textContent = `Updated ${new Date(body.refresh.refreshed_at).toLocaleString()}`;
+    if (body?.refresh?.refreshed_at) {
+      const refreshed = formatUTC(body.refresh.refreshed_at);
+      const lastUpdated = document.querySelector('#last-updated');
+      lastUpdated.classList.toggle('stale', Boolean(body.refresh.stale));
+      lastUpdated.textContent = body.refresh.stale ? `Cached data · last refreshed ${refreshed} · refresh needed` : `Updated ${refreshed}`;
+    }
   } catch (error) {
-    if (sequence === requestSequence) showError(error.message);
+    if (sequence !== requestSequence) return;
+    if (keepPreviousView && error.refresh?.stale) {
+      content.innerHTML = previousContent;
+      const refreshed = error.refresh.refreshed_at ? formatUTC(error.refresh.refreshed_at) : 'unknown time';
+      const lastUpdated = document.querySelector('#last-updated');
+      lastUpdated.classList.add('stale');
+      lastUpdated.textContent = `Refresh failed · showing cached view from ${refreshed}`;
+      return;
+    }
+    showError(error.message);
   }
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => view(button.dataset.view)));
-document.querySelector('#refresh').addEventListener('click', () => view(currentView));
+document.querySelector('#refresh').addEventListener('click', () => view(currentView, true));
 content.addEventListener('click', event => {
   const volume = event.target.closest('[data-volume]');
   if (volume) { selectedVolume = volume.dataset.volume; selectedSnapshot = ''; volumeSnapshots = null; volumeRetention = null; view('volume'); return; }

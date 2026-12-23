@@ -58,8 +58,9 @@ ENTRYPOINT ["/usr/local/bin/sb-manager"]
 
 FROM scratch AS swarm-backup-ui
 COPY --from=build /out/sb-ui /usr/local/bin/sb-ui
-COPY --from=build /out/sb /usr/local/bin/sb
+COPY --from=restic-download /out/restic /usr/local/bin/restic
 COPY --from=build /out/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /out/zoneinfo /usr/share/zoneinfo
 COPY web /opt/swarm-backup-ui
 ENV PATH=/usr/local/bin
 USER 65532

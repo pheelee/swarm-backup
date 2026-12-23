@@ -169,7 +169,7 @@ for command behavior and acceptance criteria.
 
 ## Web UI
 
-The optional `swarm-backup-ui` service provides OIDC-authenticated read and action views. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`. Deploy it behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses existing Swarm repository and S3 secrets and supports only the named roles and preflight-confirmation flows documented in the [UI specification](docs/spec/requirements.md#r22-web-ui).
+The optional `swarm-backup-ui` service currently provides OIDC-authenticated read-only views. Write actions are planned separately and are not enabled in this backend. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`. Deploy it behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses existing Swarm repository and S3 secrets and supports only the named roles and preflight-confirmation flows documented in the [UI specification](docs/spec/requirements.md#r22-web-ui).
 
 ## Safety and limitations
 
