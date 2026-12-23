@@ -1,1 +1,48 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>swarm-backup UI</title><link rel="stylesheet" href="/app.css"></head><body><main><h1>swarm-backup</h1><nav><button data-view="dashboard">Dashboard</button><button data-view="targets">Targets</button><button data-view="snapshots">Snapshots</button><button data-view="nodes">Nodes</button><button id="refresh">Refresh</button></nav><section id="content">Loading…</section></main><script src="/app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>swarm-backup</title>
+    <script>
+      try {
+        const theme = localStorage.getItem('swarm-backup-theme');
+        if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+      } catch (_) { /* System appearance remains active. */ }
+    </script>
+    <link rel="stylesheet" href="/app.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Main navigation">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/></svg></span>
+          <span><strong>swarm-backup</strong><small>Backup management</small></span>
+        </div>
+        <div class="nav-label">WORKSPACE</div>
+        <nav class="navigation" aria-label="Views">
+          <button type="button" class="nav-item active" data-view="dashboard" aria-current="page"><span data-icon="dashboard"></span><span>Overview</span></button>
+          <button type="button" class="nav-item" data-view="targets"><span data-icon="volumes"></span><span>Volumes</span></button>
+          <button type="button" class="nav-item" data-view="nodes"><span data-icon="nodes"></span><span>Nodes</span></button>
+        </nav>
+        <div class="sidebar-footer"><span class="footer-dot"></span><span>swarm-backup<small>Repository overview</small></span></div>
+      </aside>
+      <main class="main">
+        <header class="topbar">
+          <div class="breadcrumb"><span>Workspace</span><span class="crumb-separator">/</span><strong id="breadcrumb-current">Overview</strong></div>
+          <div class="top-actions">
+            <label class="theme-control"><span class="theme-icon" data-icon="theme"></span><span class="sr-only">Appearance</span><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
+            <button type="button" class="refresh-button" id="refresh"><span data-icon="refresh"></span><span>Refresh</span></button>
+          </div>
+        </header>
+        <div class="page">
+          <div class="page-heading"><div><div class="eyebrow" id="page-eyebrow">DASHBOARD</div><h1 id="page-title">Overview</h1><p id="page-description">A clear view of your backups, all in one place.</p></div><div class="updated" id="last-updated" aria-live="polite"></div></div>
+          <div id="preview-notice" class="preview-notice" hidden><span data-icon="info"></span> Preview mode <span>·</span> Showing fictional data</div>
+          <section id="content" aria-live="polite"><div class="loading">Loading backup overview…</div></section>
+        </div>
+      </main>
+    </div>
+    <script src="/app.js"></script>
+  </body>
+</html>
