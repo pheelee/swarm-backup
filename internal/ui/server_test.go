@@ -577,19 +577,91 @@ func TestInvalidSnapshotIDIsRejectedBeforeRepositoryQuery(t *testing.T) {
 	}
 }
 
-func TestNoWriteRoutesAreExposed(t *testing.T) {
+func TestActionRoutesRequirePostAndConfiguredBackend(t *testing.T) {
 	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
 	addSession(s, "admin", Admin, time.Now().Add(time.Hour))
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	get := serve(s, http.MethodGet, "/api/v1/actions/backup", "admin")
+	if get.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET action route status=%d", get.Code)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/actions/backup", strings.NewReader(`{"target":"volume:db","node":"node-1"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, withSession(request, "admin"))
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "ACTION_BACKEND_UNAVAILABLE") {
+		t.Fatalf("POST action route status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestActionPreflightAuthorizationAndAcknowledgment(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	executor := &fakeActionExecutor{}
+	s.actions = executor
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	addSession(s, "operator", Operator, time.Now().Add(time.Hour))
+	requestBody := `{"target":"volume:db","node":"node-1"}`
+	post := func(path, session, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
-		s.Handler().ServeHTTP(response, withSession(httptest.NewRequest(method, "/api/v1/actions/backup", nil), "admin"))
-		if response.Code != http.StatusNotFound {
-			t.Fatalf("%s write route status=%d", method, response.Code)
-		}
+		s.Handler().ServeHTTP(response, withSession(req, session))
+		return response
+	}
+	if response := post("/api/v1/actions/backup/preflight", "viewer", requestBody); response.Code != http.StatusForbidden {
+		t.Fatalf("Viewer preflight status=%d body=%s", response.Code, response.Body.String())
+	}
+	preflight := post("/api/v1/actions/backup/preflight", "operator", requestBody)
+	if preflight.Code != http.StatusOK {
+		t.Fatalf("preflight status=%d body=%s", preflight.Code, preflight.Body.String())
+	}
+	data := decodeEnvelope(t, preflight).Data.(map[string]any)
+	id, _ := data["preflight_id"].(string)
+	if id == "" {
+		t.Fatalf("missing preflight id: %+v", data)
+	}
+	unconfirmed := post("/api/v1/actions/backup", "operator", `{"target":"volume:db","node":"node-1","preflight_id":"`+id+`"}`)
+	if unconfirmed.Code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed action status=%d body=%s", unconfirmed.Code, unconfirmed.Body.String())
+	}
+	stale := post("/api/v1/actions/backup", "operator", `{"target":"volume:other","node":"node-1","preflight_id":"`+id+`","acknowledged":true}`)
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale action status=%d body=%s", stale.Code, stale.Body.String())
+	}
+	preflight = post("/api/v1/actions/backup/preflight", "operator", requestBody)
+	data = decodeEnvelope(t, preflight).Data.(map[string]any)
+	id, _ = data["preflight_id"].(string)
+	executor.revision++
+	changedImpact := post("/api/v1/actions/backup", "operator", `{"target":"volume:db","node":"node-1","preflight_id":"`+id+`","acknowledged":true}`)
+	if changedImpact.Code != http.StatusConflict || !strings.Contains(changedImpact.Body.String(), "PREFLIGHT_STALE") {
+		t.Fatalf("changed preflight status=%d body=%s", changedImpact.Code, changedImpact.Body.String())
+	}
+	preflight = post("/api/v1/actions/backup/preflight", "operator", requestBody)
+	data = decodeEnvelope(t, preflight).Data.(map[string]any)
+	id, _ = data["preflight_id"].(string)
+	completed := post("/api/v1/actions/backup", "operator", `{"target":"volume:db","node":"node-1","preflight_id":"`+id+`","acknowledged":true}`)
+	if completed.Code != http.StatusOK || executor.executeCalls != 1 {
+		t.Fatalf("execution status=%d calls=%d body=%s", completed.Code, executor.executeCalls, completed.Body.String())
+	}
+	result := decodeEnvelope(t, completed).Data.(map[string]any)
+	if result["status"] != "completed" || result["run_id"] == "" {
+		t.Fatalf("unexpected result: %+v", result)
 	}
 }
 
 func timePtr(value time.Time) *time.Time { return &value }
+
+type fakeActionExecutor struct {
+	executeCalls int
+	revision     int
+}
+
+func (f *fakeActionExecutor) Preflight(_ context.Context, _ string, request ActionRequest) (map[string]any, error) {
+	return map[string]any{"target": request.Target, "node": request.Node, "revision": f.revision}, nil
+}
+func (f *fakeActionExecutor) Execute(_ context.Context, _ string, _ ActionRequest) (string, any, error) {
+	f.executeCalls++
+	return "done", nil, nil
+}
 
 type fakeOIDC struct {
 	identity                Identity

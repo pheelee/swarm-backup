@@ -169,15 +169,18 @@ for command behavior and acceptance criteria.
 
 ## Web UI
 
-The optional `swarm-backup-ui` service currently provides OIDC-authenticated read-only views. Write actions are planned separately and are not enabled in this backend. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`. Deploy it behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses existing Swarm repository and S3 secrets and supports only the named roles and preflight-confirmation flows documented in the [UI specification](docs/spec/requirements.md#r22-web-ui).
+The optional `swarm-backup-ui` service provides OIDC-authenticated views and is under active development. The current T45 implementation enables backup, restore, relabel, forget, prune-now, quiesce, and lease release through fixed `sb` CLI argument sets with server-side role checks, short-lived repeated preflights, and a required confirmation checkbox. `sb prune --dry-run` previews snapshot retention removals without changing the repository; it does not estimate reclaimed bytes. Quiesce leases created from the UI are manager-controlled and expire automatically unless released or renewed with `sb quiesce renew <lease>`; the UI does not renew manual leases. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`; deploy behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses the existing repository, S3, alert-delivery, and manager-token secrets required by the fixed CLI paths; secret values are never returned to the browser. Review the role matrix and service limitations in the [UI specification](docs/spec/requirements.md#r22-web-ui).
+
+**Security warning:** T45 mounts the manager's Docker socket into the UI container so it can start the existing Swarm jobs. This grants effectively unrestricted Docker/Swarm control; `:ro`, non-root UID, and dropped Linux capabilities do not reduce that access. OIDC roles constrain normal requests only, not a compromised UI process. Treat UI compromise as Swarm compromise and deploy only for trusted administrators behind the configured HTTPS proxy.
 
 ## Safety and limitations
 
 - Docker socket access is privileged. A read-only socket bind still grants
-  Docker API access; the manager socket grants control of the Swarm, and each
-  agent socket grants control of its node.
-- Keep `sb-control` restricted to agents, manager, and jobs. Keep repository
-  and S3 credentials away from the manager.
+  Docker API access; the manager and UI sockets grant control of the Swarm, and
+  each agent socket grants control of its node.
+- Keep `sb-control` restricted to agents, manager, jobs, and the UI action
+  service; the UI uses only authenticated fixed manager lease calls there. Keep
+  repository and S3 credentials away from the manager.
 - Do not run `docker volume prune --all` indiscriminately; it can remove
   volumes for services scaled to zero.
 - Restores cover whole volumes. ctime, atime, inode numbers, sockets,

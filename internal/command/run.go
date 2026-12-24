@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -70,6 +71,11 @@ func Run(component string, args []string) int {
 		defer stop()
 		return runSwarmBackupNow(ctx, args)
 	}
+	if component == "sb" && len(args) > 0 && args[0] == "quiesce" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return runQuiesceCommand(ctx, args)
+	}
 	if component == "sb" && len(args) == 1 && args[0] == "agent" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -81,9 +87,35 @@ func Run(component string, args []string) int {
 		}
 		return 0
 	}
-	if component == "sb" && len(args) == 1 && args[0] == "prune" {
+	if component == "sb" && len(args) > 0 && args[0] == "prune" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		if len(args) == 2 && args[1] == "now" {
+			if err := prune.RunNow(ctx); err != nil {
+				if _, writeErr := fmt.Fprintf(os.Stderr, "sb prune: %s\n", err); writeErr != nil {
+					return 1
+				}
+				return commandExitCode(err)
+			}
+			return 0
+		}
+		if len(args) == 2 && args[1] == "--dry-run" {
+			report, err := prune.PreviewFromEnv(ctx)
+			if err == nil {
+				err = json.NewEncoder(os.Stdout).Encode(report)
+			}
+			if err != nil {
+				if _, writeErr := fmt.Fprintf(os.Stderr, "sb prune: %s\n", err); writeErr != nil {
+					return 1
+				}
+				return 1
+			}
+			return 0
+		}
+		if len(args) != 1 {
+			_ = writeCommandError("sb", fmt.Errorf("%w: expected prune [now|--dry-run]", repository.ErrUsage))
+			return 2
+		}
 		if err := prune.Run(ctx); err != nil {
 			if _, writeErr := fmt.Fprintf(os.Stderr, "sb prune: %s\n", err); writeErr != nil {
 				return 1

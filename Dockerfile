@@ -57,6 +57,7 @@ COPY --from=build /out/zoneinfo /usr/share/zoneinfo
 ENTRYPOINT ["/usr/local/bin/sb-manager"]
 
 FROM scratch AS swarm-backup-ui
+COPY --from=build /out/sb /usr/local/bin/sb
 COPY --from=build /out/sb-ui /usr/local/bin/sb-ui
 COPY --from=restic-download /out/restic /usr/local/bin/restic
 COPY --from=build /out/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

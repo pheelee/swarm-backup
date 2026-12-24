@@ -135,6 +135,31 @@ func (m *LeaseManager) Acquire(target, nodeID, purpose, requestID string) (Lease
 	return cloneLease(lease), nil
 }
 
+func (m *LeaseManager) Lookup(id string) (Lease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lease, ok := m.leases[id]
+	if !ok {
+		return Lease{}, ErrLeaseNotFound
+	}
+	if !lease.ExpiresAt.After(m.now()) || !lease.MaxUntil.After(m.now()) {
+		return Lease{}, ErrLeaseExpired
+	}
+	return cloneLease(lease), nil
+}
+
+func (m *LeaseManager) CheckAvailable(target string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, busy := m.byTarget[target]; busy {
+		return ErrTargetBusy
+	}
+	if len(m.slots) >= cap(m.slots) {
+		return ErrLimitReached
+	}
+	return nil
+}
+
 func (m *LeaseManager) Renew(id string) (Lease, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

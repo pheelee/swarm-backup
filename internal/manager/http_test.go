@@ -25,6 +25,8 @@ func TestHandlerHealthAndBearerAuthorization(t *testing.T) {
 		{name: "health is unauthenticated", method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
 		{name: "health method restriction", method: http.MethodPost, path: "/healthz", wantStatus: http.StatusMethodNotAllowed},
 		{name: "quiesce requires token", method: http.MethodPost, path: "/v1/quiesce", wantStatus: http.StatusUnauthorized},
+		{name: "preview requires token", method: http.MethodPost, path: "/v1/quiesce/preview", wantStatus: http.StatusUnauthorized},
+		{name: "lease inspect requires token", method: http.MethodPost, path: "/v1/lease", wantStatus: http.StatusUnauthorized},
 		{name: "wrong token refused", method: http.MethodPost, path: "/v1/quiesce", auth: "Bearer wrong", wantStatus: http.StatusUnauthorized},
 		{name: "authorized unsupported operation", method: http.MethodPost, path: "/v1/quiesce", auth: "Bearer manager-secret", wantStatus: http.StatusNotImplemented},
 		{name: "non-api path hidden", method: http.MethodGet, path: "/private", wantStatus: http.StatusNotFound},

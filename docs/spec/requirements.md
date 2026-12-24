@@ -132,6 +132,8 @@ Conventions
 - **R14.13** Repeated calls with the same `request_id` or lease shall be idempotent. [U]
 - **R14.14** If consuming tasks do not stop within the scale-down timeout (default 5 min), then the manager shall restore the services, return an error and alert. [U, F]
 - **R14.15** The manager shall act only on services that consume a target whose effective consistency is `stop`, as stated by the agent. It shall never act on swarm-backup's own services (label `swarm-backup.component`) and shall offer no generic command execution. [U]
+- **R14.16** `POST /v1/quiesce/preview {target, node_id, purpose, consistency, request_id}` shall return the current service impact and refusal conditions without reserving a lease or changing Swarm state. Actual acquisition shall independently repeat every check; preview does not reserve capacity or guarantee the later request. [U]
+- **R14.17** `POST /v1/lease {lease}` shall return active lease metadata and affected service IDs only for a valid current lease. It shall not renew or otherwise change the lease. [U]
 
 ## R15 Manager runtime and security
 
@@ -139,7 +141,7 @@ Conventions
 - **R15.2** The manager shall run as a non-root numeric UID, with the Docker socket's GID as primary group, a read-only root filesystem and all capabilities dropped. [M: stack review, I]
 - **R15.3** `sb-manager health` shall be the container health check. [I]
 - **R15.4** Every API call shall need `Authorization: Bearer <token>`, compared in constant time against the Swarm secret. [U]
-- **R15.5** The manager API shall listen only on a dedicated encrypted overlay network that only agents, restore jobs and the manager join. [M: stack review]
+- **R15.5** The manager API shall listen only on a dedicated encrypted overlay network joined by agents, restore jobs, the UI action service, and the manager. The UI shall use the manager API only for fixed quiesce preview/acquire/inspect/release calls through the `sb` CLI; it shall not expose a generic manager proxy. [M: stack review]
 - **R15.6** The manager shall use only the Docker API calls listed in design §9.3, enforced by a wrapper interface and a unit test. [U]
 
 ## R16 Docker API access
@@ -176,7 +178,7 @@ Conventions
 - **R22.4** `Viewer` shall have read-only access. `Operator` shall be allowed to run backup-now, restore, relabel, and quiesce actions. `Admin` shall additionally be allowed to forget a target, prune now, and release an existing quiesce lease. No role shall permit an action outside this matrix. [U]
 - **R22.5** Before a write action, the UI shall display the full existing CLI preflight/result applicable to that action, including target, node, snapshot, confirmation-impact summary, and every refusal or precondition. A write request shall proceed only after a modal checkbox acknowledgment and the server's independent role/preflight verification. [U, I]
 - **R22.6** The UI shall execute every write through the existing `sb` Swarm-mode CLI/job implementation, not by directly mutating Docker or repository state. It shall not accept arbitrary CLI arguments or repository URLs. [U, I]
-- **R22.7** The UI backend shall use the existing repository password and S3 credentials exposed to Swarm components. [M]
+- **R22.7** The UI backend shall use the existing repository password and S3 credentials exposed to Swarm components. The CLI action runtime shall also receive only the existing manager API token and alert-delivery secret required by its fixed quiesce/prune commands. [M]
 - **R22.8** The UI shall send no automatic repository polling or background refresh. Each view shall refresh only by explicit user action, and shall display the UTC time of the last successful refresh and a stale-cache indicator for unavailable or expired cached data. [U]
 - **R22.9** The UI shall expose the following read-only API resources and exact routes:
   - `GET /api/v1/session` — authenticated user's display name, initials, role, and validated HTTPS OIDC `picture` URL when present; do not return the OIDC subject or tokens.
@@ -217,7 +219,7 @@ Conventions
   [U, I]
 - **R22.15** A write action modal shall display the target/node/snapshot impact and require an explicit checkbox acknowledgment before submission. Destructive actions (`forget`, `prune`, `release`) shall show a prominent warning and the modal may add no additional confirmation field. [U]
 - **R22.16** Read operations shall use the existing restic/S3 timeout and lock behavior. The UI shall not expose arbitrary restic commands or arguments, repository locations, credentials, or raw environment values. [U]
-- **R22.17** The UI service shall use a read-only root filesystem, drop Linux capabilities, run as a non-root UID, and have no host Docker socket mount. It may run `sb` Swarm mode only through an explicitly mounted and protected Docker endpoint or established operator execution mechanism. [M]
+- **R22.17** The UI service shall use a read-only root filesystem, drop Linux capabilities, and run as a non-root UID. It mounts the local Docker socket to run the fixed, allowlisted `sb` Swarm-mode operations in R22.6. A socket mount grants effectively unrestricted Docker/Swarm control despite read-only bind options or dropped Linux capabilities; deploy only for trusted administrators behind the configured OIDC role controls and HTTPS proxy, and document that compromise of the UI can compromise the Swarm. [M]
 
 - **R22.18** The UI shall provide a responsive visual language with a persistent desktop navigation sidebar and a fixed bottom navigation bar on narrow screens, a clear content hierarchy, restrained accent colors, summary cards, status badges and readable data views. The user shall be able to select System, Light or Dark appearance; System shall be the default and shall follow changes to the operating system preference. An explicit selection shall persist in browser-local preferences. All themes shall retain readable contrast, visible keyboard focus and equivalent functionality. [U, M]
 - **R22.19** Selecting a volume shall open a vertical timeline containing only that volume's currently existing snapshots, newest first. Each entry shall show its ID, creation time, node and kind when available, and labels for daily and/or weekly retention when those reasons are known. A snapshot can have both labels; a snapshot retained only for another reason or whose reasons are unknown shall not be mislabeled as daily or weekly. The timeline shall omit already removed snapshots and shall not display predicted prune dates. Selecting a snapshot shall only select a prospective restore point; it shall not initiate a restore. [U, I]

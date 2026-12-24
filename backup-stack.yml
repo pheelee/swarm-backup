@@ -114,6 +114,8 @@ services:
       SB_OIDC_ROLE_CLAIM: ${SB_OIDC_ROLE_CLAIM:-roles}
       SB_OIDC_CLIENT_SECRET_FILE: /run/secrets/sb_oidc_client_secret
       SB_UI_WEB_DIR: /opt/swarm-backup-ui
+      SB_UI_SB_BINARY: /usr/local/bin/sb
+      SB_JOB_IMAGE: ${SB_IMAGE:?set SB_IMAGE to a pinned UI job image}
       XDG_CACHE_HOME: /tmp/cache
     configs:
       - source: runtime_env
@@ -122,19 +124,26 @@ services:
       - sb_repo_password
       - sb_s3_access_key
       - sb_s3_secret_key
+      - sb_shoutrrr_url
+      - sb_manager_token
       - sb_oidc_client_secret
     volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
       - type: tmpfs
         target: /tmp
         tmpfs:
           size: 67108864
           mode: 1777
     networks:
+      - control
       - s3
     read_only: true
     cap_drop:
       - ALL
-    user: "65532"
+    user: "65532:${SB_DOCKER_SOCKET_GID:?set SB_DOCKER_SOCKET_GID to the socket group ID}"
     healthcheck:
       test: ["CMD", "/usr/local/bin/sb-ui", "health"]
       interval: 30s
@@ -144,6 +153,9 @@ services:
       labels:
         swarm-backup.component: ui
       replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
       restart_policy:
         condition: any
 

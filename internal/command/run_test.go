@@ -19,7 +19,9 @@ func TestUsageHelp(t *testing.T) {
 		want []string
 	}{
 		{name: "no arguments", want: []string{"Usage:", "backup now", "restore", "--direct"}},
-		{name: "root help", args: []string{"--help"}, want: []string{"snapshots", "forget-target", "jobs gc"}},
+		{name: "root help", args: []string{"--help"}, want: []string{"snapshots", "forget-target", "quiesce", "jobs gc"}},
+		{name: "prune help", args: []string{"help", "prune"}, want: []string{"Usage: sb prune [now|--dry-run]", "without mutation"}},
+		{name: "quiesce help", args: []string{"help", "quiesce"}, want: []string{"quiesce release", "--dry-run", "automatically"}},
 		{name: "backup help", args: []string{"backup", "now", "--help"}, want: []string{"--node", "--target", "--include-inactive"}},
 		{name: "restore help", args: []string{"help", "restore"}, want: []string{"--snapshot", "--from-node", "--dry-run", "--safety-copy", "--quiesce"}},
 		{name: "help after options", args: []string{"restore", "volume:db", "--node", "worker", "--help"}, want: []string{"Usage: sb restore", "--overwrite"}},

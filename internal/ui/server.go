@@ -152,10 +152,11 @@ type refreshInfo struct {
 }
 
 type Server struct {
-	config Config
-	repo   ReadRepository
-	oidc   OIDCClient
-	now    func() time.Time
+	config  Config
+	repo    ReadRepository
+	oidc    OIDCClient
+	actions ActionExecutor
+	now     func() time.Time
 
 	sessionMu sync.Mutex
 	sessions  map[string]Session
@@ -163,6 +164,10 @@ type Server struct {
 
 	cacheMu sync.Mutex
 	cache   map[string]CacheEntry
+
+	actionMu    sync.Mutex
+	preflights  map[string]pendingPreflight
+	actionSlots chan struct{}
 }
 
 func NewFromEnv() (*Server, error) {
@@ -226,7 +231,12 @@ func NewFromEnv() (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newServer(uiConfig, reader, &oidcClient{provider: provider, oauth: oauth}, time.Now)
+	server, err := newServer(uiConfig, reader, &oidcClient{provider: provider, oauth: oauth}, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	server.actions = newCLIActionExecutor(envOr("SB_UI_SB_BINARY", "/usr/local/bin/sb"), reader)
+	return server, nil
 }
 
 func validateOIDCURL(value string, allowLoopbackHTTP bool) error {
@@ -271,7 +281,7 @@ func newServer(cfg Config, reader ReadRepository, oidcFlow OIDCClient, now func(
 	if now == nil {
 		now = time.Now
 	}
-	return &Server{config: cfg, repo: reader, oidc: oidcFlow, now: now, sessions: make(map[string]Session), flows: make(map[string]loginFlow), cache: make(map[string]CacheEntry)}, nil
+	return &Server{config: cfg, repo: reader, oidc: oidcFlow, now: now, sessions: make(map[string]Session), flows: make(map[string]loginFlow), cache: make(map[string]CacheEntry), preflights: make(map[string]pendingPreflight), actionSlots: make(chan struct{}, 2)}, nil
 }
 
 func envOr(key, fallback string) string {
@@ -302,6 +312,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/nodes/", s.requireViewer(s.nodeRoute))
 	mux.HandleFunc("/api/v1/repository", s.requireViewer(s.repositorySummary))
 	mux.HandleFunc("/api/v1/repository/check", s.requireViewer(s.repositoryCheck))
+	mux.HandleFunc("/api/v1/actions/", s.actionRoute)
 	mux.HandleFunc("/api/v1/", s.apiNotFound)
 	mux.HandleFunc("/", s.frontend)
 	return securityHeaders(mux)

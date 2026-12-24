@@ -57,6 +57,15 @@ let selectedSnapshot = '';
 let volumeSnapshots = null;
 let volumeRetention = null;
 let requestSequence = 0;
+let pendingAction = null;
+let actionPreflight = null;
+let actionController = null;
+let latestQuiesceLease = '';
+let mockPreviewMode = false;
+const actionDialog = document.querySelector('#action-dialog');
+const actionForm = document.querySelector('#action-form');
+const actionDialogBody = document.querySelector('#action-dialog-body');
+const actionSubmit = document.querySelector('#action-submit');
 
 function applyTheme(theme) {
   const selected = ['system', 'dark', 'light'].includes(theme) ? theme : 'system';
@@ -163,14 +172,17 @@ function dashboard(status, targets, repository, check) {
   return `<div class="metrics">${metric('volumes','Volumes', data.targets ?? allTargets?.length, 'Backup targets')}${metric('snapshots','Snapshots', data.snapshot_count, 'Available snapshots')}${metric('repository','Repository size', formatBytes(size), repoData.id ? `ID ${repoData.id}` : 'Used by swarm-backup')}${metric('alert','Stale volumes', stale, stale === 0 ? 'No stale targets' : 'Needs attention')}${metric('nodes','Duplicates', data.duplicates, 'Detected active copies')}${metric('check','Data check', checkData.status || 'unknown', checkData.last_check ? `Last ${formatTime(checkData.last_check)}` : 'No check history available')}</div>${volumeList(allTargets)}`;
 }
 function renderVolumeTimeline() {
-  return `<button type="button" class="back-link" data-navigate="targets">← All volumes</button>${retentionPolicy(volumeRetention)}${panel('Backup timeline', 'When backups were taken and their retention reasons.', snapshotTimeline(volumeSnapshots))}${actionPanel([{name:'backup',label:'Backup now',role:'Operator'},{name:'relabel',label:'Relabel volume',role:'Operator'},{name:'forget',label:'Forget target',role:'Admin'},{name:'quiesce',label:'Quiesce service',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
+  const actions = [{name:'backup',label:'Backup now',role:'Operator'}];
+  if (selectedSnapshot) actions.push({name:'restore',label:'Restore selected snapshot',role:'Operator'});
+  actions.push({name:'relabel',label:'Relabel volume',role:'Operator'},{name:'forget',label:'Forget target',role:'Admin'},{name:'quiesce',label:'Quiesce service',role:'Operator'},{name:'release',label:'Release lease',role:'Admin'});
+  return `<button type="button" class="back-link" data-navigate="targets">← All volumes</button>${retentionPolicy(volumeRetention)}${panel('Backup timeline', 'When backups were taken and their retention reasons.', snapshotTimeline(volumeSnapshots))}${actionPanel(actions)}`;
 }
 function actionPanel(actions) {
-  const controls = actions.filter(action => currentUserRole === 'Admin' || (currentUserRole === 'Operator' && action.role === 'Operator')).map(action => `<button type="button" data-action="${escapeHTML(action.name)}" disabled title="Write actions are not enabled in the read-only backend">${escapeHTML(action.label)}</button>`).join('');
+  const controls = actions.filter(action => currentUserRole === 'Admin' || (currentUserRole === 'Operator' && action.role === 'Operator')).map(action => `<button type="button" data-action="${escapeHTML(action.name)}" ${(action.disabled || mockPreviewMode) ? `disabled title="${escapeHTML(mockPreviewMode ? 'Actions are disabled in this fictional preview' : action.title || 'This operation does not have a safe preflight') }"` : ''}>${escapeHTML(action.label)}</button>`).join('');
   const access = currentUserRole === 'Viewer' ? '<p class="empty-note">Your Viewer role is read-only.</p>' : '';
   const selected = selectedSnapshot ? `Selected restore point: ${escapeHTML(selectedSnapshot)}` : 'Select a snapshot to prepare a restore preflight.';
-  const preflight = `<div class="action-state"><span class="action-state-label">PREFLIGHT</span><strong>Not run</strong><p>${selected}</p><small>Write-action preflight becomes available with the action backend.</small></div>`;
-  const result = `<div class="action-state"><span class="action-state-label">LATEST RESULT</span><strong>No UI operation run</strong><p>Job status and redacted results will appear here when write actions are enabled.</p></div>`;
+  const preflight = `<div class="action-state"><span class="action-state-label">PREFLIGHT</span><strong>Not run</strong><p>${selected}</p><small>The server rechecks the action preflight immediately before execution.</small></div>`;
+  const result = `<div class="action-state" id="latest-action-result"><span class="action-state-label">LATEST RESULT</span><strong>No UI operation run</strong><p>Action status and redacted result details will appear here.</p></div>`;
   return panel('Operations', 'Preflight and action results', `${access}<div class="action-buttons">${controls}</div><div class="action-feedback">${preflight}${result}</div>`);
 }
 function repositoryView(repository, check, status) {
@@ -179,7 +191,7 @@ function repositoryView(repository, check, status) {
   const summary = status?.data || {};
   const healthCard = `<div class="health-state"><span class="health-dot unknown"></span><div><strong>Integrity-check history ${escapeHTML(health.status || 'unknown')}</strong><p>${escapeHTML(health.detail || 'No durable check history is available.')}</p></div></div>`;
   const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(repo.id || summary.repository_id)}</dd></div><div><dt>Repository size</dt><dd>${formatBytes(repo.size_bytes ?? summary.repository_size_bytes)}</dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
-  return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'}])}`;
+  return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
 }
 function setAvatarFallback() {
   avatarImage.hidden = true;
@@ -255,6 +267,7 @@ async function view(name, forceRefresh = false) {
       ]);
       if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
       body = responses[0].value;
+      mockPreviewMode = body?.refresh?.source === 'mock';
       rendered = dashboard(responses[0].value, responses[1].value, responses[2].value, responses[3].value);
     } else if (name === 'repository') {
       const responses = await Promise.allSettled([
@@ -262,11 +275,13 @@ async function view(name, forceRefresh = false) {
       ]);
       if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
       body = responses[2].value;
+      mockPreviewMode = body?.refresh?.source === 'mock';
       rendered = repositoryView(responses[0].value, responses[1].value, responses[2].value);
     } else {
       const path = name === 'volume' ? `/api/v1/targets/${encodeURIComponent(selectedVolume)}/snapshots` : name === 'targets' ? '/api/v1/targets' : `/api/v1/${name}`;
       body = await load(path, forceRefresh);
       if (sequence !== requestSequence) return;
+      mockPreviewMode = body?.refresh?.source === 'mock';
       if (name === 'targets') rendered = volumeList(items(body.data, 'targets'));
       if (name === 'volume') {
         const snapshots = items(body.data, 'snapshots');
@@ -301,6 +316,119 @@ async function view(name, forceRefresh = false) {
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => view(button.dataset.view)));
 document.querySelector('#refresh').addEventListener('click', () => view(currentView, true));
+
+function initialActionRequest(action) {
+  const latestNode = [...(volumeSnapshots || [])].sort((a, b) => Date.parse(b.time) - Date.parse(a.time)).find(item => item.node)?.node || '';
+  const request = {target: selectedVolume || '', node: latestNode};
+  if (action === 'restore') { request.snapshot = selectedSnapshot; request.settings = {}; }
+  if (action === 'relabel') request.settings = {set:{}, unset:[]};
+  if (action === 'quiesce') request.settings = {purpose:'restore'};
+  if (action === 'release') return {settings:{lease:latestQuiesceLease}};
+  if (action === 'forget' || action === 'prune') return action === 'prune' ? {} : {target:selectedVolume};
+  return request;
+}
+function showActionDialog(action) {
+  if (!actionDialog || !actionForm) return;
+  pendingAction = {action, request:initialActionRequest(action)};
+  actionPreflight = null;
+  const request = pendingAction.request;
+  let fields = '';
+  if (['backup','restore','relabel','forget','quiesce'].includes(action)) fields += `<label class="dialog-field">Target<input name="target" value="${escapeHTML(request.target || '')}" readonly></label>`;
+  if (['backup','restore','relabel','quiesce'].includes(action)) fields += `<label class="dialog-field">Node<input name="node" value="${escapeHTML(request.node || '')}" required autocomplete="off"></label>`;
+  if (action === 'quiesce') fields += `<label class="dialog-field">Lease purpose<select name="purpose"><option value="backup">Backup consistency</option><option value="restore" selected>Restore consistency</option></select></label>`;
+  if (action === 'release') fields += `<label class="dialog-field">Lease ID<input name="lease" value="${escapeHTML(request.settings.lease || '')}" required autocomplete="off" spellcheck="false"></label>`;
+  if (action === 'restore') fields += `<label class="dialog-field">Snapshot ID<input name="snapshot" value="${escapeHTML(request.snapshot || '')}" required autocomplete="off"></label><label class="dialog-check"><input name="overwrite" type="checkbox"><span>Overwrite the destination volume.</span></label><label class="dialog-check"><input name="safety-copy" type="checkbox"><span>Create a safety copy before overwriting.</span></label><label class="dialog-check"><input name="force" type="checkbox"><span>Force past service-reference checks.</span></label><label class="dialog-check"><input name="quiesce" type="checkbox"><span>Quiesce referencing Swarm services.</span></label>`;
+  if (action === 'relabel') fields += `<label class="dialog-field">Backup label key<input name="label-key" value="backup.retention" required></label><label class="dialog-field">New value<input name="label-value" value="7/4" required></label>`;
+  const warning = ['forget','prune','release'].includes(action) ? `<div class="dialog-warning">Destructive action: review the scope and impact carefully before continuing.</div>` : '';
+  actionDialog.querySelector('#action-dialog-title').textContent = ({backup:'Backup now',restore:'Restore snapshot',relabel:'Relabel volume',forget:'Forget target',prune:'Prune repository',quiesce:'Quiesce service',release:'Release lease'})[action] || 'Review action';
+  actionDialogBody.innerHTML = `${warning}${fields}<p class="dialog-error" id="action-dialog-error" hidden></p>`;
+  actionSubmit.type = 'submit';
+  actionSubmit.onclick = null;
+  actionSubmit.textContent = 'Run preflight';
+  actionSubmit.disabled = false;
+  actionDialog.showModal();
+}
+function actionFormRequest() {
+  const data = new FormData(actionForm);
+  const action = pendingAction.action;
+  const request = {...pendingAction.request};
+  if (data.has('node')) request.node = String(data.get('node')).trim();
+  if (data.has('snapshot')) request.snapshot = String(data.get('snapshot')).trim();
+  if (action === 'restore') request.settings = {overwrite:data.has('overwrite'), safety_copy:data.has('safety-copy'), force:data.has('force'), quiesce:data.has('quiesce')};
+  if (action === 'relabel') request.settings = {set:{[String(data.get('label-key')).trim()]:String(data.get('label-value'))}, unset:[]};
+  if (action === 'quiesce') request.settings = {purpose:String(data.get('purpose'))};
+  if (action === 'release') request.settings = {lease:String(data.get('lease')).trim()};
+  return request;
+}
+async function postAction(path, request, signal) {
+  const response = await fetch(path, {method:'POST', credentials:'same-origin', headers:{Accept:'application/json','Content-Type':'application/json'}, body:JSON.stringify(request), signal});
+  const body = await response.json();
+  if (!response.ok && !body.data) throw new Error(body.error?.message || 'Action request failed.');
+  return body;
+}
+function showActionError(message) {
+  const error = actionDialogBody.querySelector('#action-dialog-error');
+  if (error) { error.textContent = message; error.hidden = false; }
+}
+function renderActionImpact(impact) {
+  const warning = ['forget','prune','release'].includes(pendingAction.action) ? '<div class="dialog-warning">Destructive action: review this impact before confirming.</div>' : '';
+  actionDialogBody.innerHTML = `${warning}<pre class="dialog-impact">${escapeHTML(JSON.stringify(impact, null, 2))}</pre><label class="dialog-check"><input id="action-acknowledge" type="checkbox"><span>I reviewed this preflight and acknowledge the displayed impact.</span></label><p class="dialog-error" id="action-dialog-error" hidden></p>`;
+  actionSubmit.textContent = 'Confirm and run action';
+  actionSubmit.disabled = true;
+  actionDialogBody.querySelector('#action-acknowledge').addEventListener('change', event => { actionSubmit.disabled = !event.target.checked; });
+}
+function showActionResult(data) {
+  if (data.status === 'completed' && typeof data.result?.output === 'string') {
+    try {
+      const output = JSON.parse(data.result.output);
+      if (typeof output.lease === 'string') latestQuiesceLease = output.lease;
+    } catch (_) { /* Other sb actions return text output. */ }
+  }
+  const result = document.querySelector('#latest-action-result');
+  if (result) result.innerHTML = `<span class="action-state-label">LATEST RESULT</span><strong>${escapeHTML(data.status || 'unknown')}</strong><p>${escapeHTML(data.error?.message || data.result?.output || 'No result detail returned.')}</p>${data.error?.retryable ? '<small>This failure may be transient. Close and start a new action to retry after reviewing a fresh preflight.</small>' : ''}<small>Run ID: ${escapeHTML(data.run_id || '—')}</small>`;
+}
+if (actionDialog && actionForm) {
+  actionDialog.querySelector('#action-dialog-close')?.addEventListener('click', () => actionDialog.close());
+  actionDialog.querySelector('#action-cancel')?.addEventListener('click', () => actionDialog.close());
+  actionDialog.addEventListener('close', () => { if (actionController) actionController.abort(); actionController = null; pendingAction = null; actionPreflight = null; });
+  actionForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!pendingAction) return;
+    actionSubmit.disabled = true;
+    try {
+      if (!actionPreflight) {
+        actionSubmit.textContent = 'Preparing preflight…';
+        const request = actionFormRequest();
+        actionController = new AbortController();
+        const result = await postAction(`/api/v1/actions/${encodeURIComponent(pendingAction.action)}/preflight`, request, actionController.signal);
+        actionController = null;
+        actionPreflight = result.data;
+        pendingAction.request = request;
+        renderActionImpact(actionPreflight.impact);
+      } else {
+        actionSubmit.textContent = 'Running action…';
+        actionController = new AbortController();
+        const result = await postAction(`/api/v1/actions/${encodeURIComponent(pendingAction.action)}`,  {...pendingAction.request, preflight_id:actionPreflight.preflight_id, acknowledged:true}, actionController.signal);
+        actionController = null;
+        showActionResult(result.data || {});
+        actionDialogBody.innerHTML = `<div class="dialog-impact">${escapeHTML(JSON.stringify(result.data || {}, null, 2))}</div>`;
+        actionSubmit.type = 'button';
+        actionSubmit.textContent = 'Close';
+        actionSubmit.disabled = false;
+        actionSubmit.onclick = () => actionDialog.close();
+      }
+    } catch (error) {
+      actionController = null;
+      if (error.name === 'AbortError') {
+        showActionResult({status:'cancelled', error:{message:'Action request was cancelled.'}});
+        if (actionDialog.open) actionDialog.close();
+        return;
+      }
+      showActionError(error.message);
+      actionSubmit.disabled = false;
+    }
+  });
+}
 content.addEventListener('input', event => {
   if (event.target.id !== 'volume-search') return;
   const query = event.target.value.trim().toLowerCase();
@@ -311,6 +439,8 @@ content.addEventListener('input', event => {
   if (count) count.textContent = `${visible} ${visible === 1 ? 'volume' : 'volumes'}`;
 });
 content.addEventListener('click', event => {
+  const action = event.target.closest('[data-action]');
+  if (action) { showActionDialog(action.dataset.action); return; }
   const volume = event.target.closest('[data-volume]');
   if (volume) { selectedVolume = volume.dataset.volume; selectedSnapshot = ''; volumeSnapshots = null; volumeRetention = null; view('volume'); return; }
   const snapshot = event.target.closest('[data-snapshot]');

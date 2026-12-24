@@ -23,9 +23,10 @@ Commands:
   restore        Restore a whole volume to a node
   relabel        Change backup labels on an existing volume
   forget-target  Forget all snapshots for a retired target
+  quiesce        Preview or manage a temporary service quiesce lease
   jobs gc        Remove eligible finished backup jobs
   agent          Run the scheduled backup agent
-  prune          Run the scheduled prune service
+  prune          Run or preview scheduled retention
   health         Check the agent heartbeat
 
 Options:
@@ -33,10 +34,11 @@ Options:
   -h, --help     Show help
 
 Run 'sb help <command>' or 'sb <command> --help' for command details.
-Repository, backup, restore, and relabel Swarm commands require access to a
+Repository, backup, restore, relabel, and prune-now commands require access to a
 Swarm manager, SB_JOB_IMAGE, repository configuration, and deployed secrets and
-networks. SB_CONFIG_FILE may point to a file of non-secret settings. Targets
-use the form volume:<name>.
+networks. Quiesce commands require the manager API token and access to a Swarm
+manager's Docker API. SB_CONFIG_FILE may point to a file of non-secret settings.
+Targets use the form volume:<name>.
 `
 
 var commandHelp = map[string]string{
@@ -107,9 +109,23 @@ least 24 hours.
 
 Run the scheduled backup agent. This is normally started by the Swarm stack.
 `,
-	"prune": `Usage: sb prune
+	"prune": `Usage: sb prune [now|--dry-run]
 
 Run the scheduled retention, prune, and repository-check service.
+
+  now        Run pruning and repository checks immediately
+  --dry-run  Preview snapshots retention would forget without mutation
+`,
+	"quiesce": `Usage:
+  sb quiesce <target> --node <hostname> --purpose backup|restore [--dry-run]
+  sb quiesce renew <lease>
+  sb quiesce release <lease> [--result ok|failed] [--dry-run]
+
+Create or release a temporary manager-controlled service quiesce lease.
+A new lease expires automatically unless it is renewed by its holder.
+
+  --dry-run  Preview affected services or inspect a lease without changing it
+  --result   Report whether the leased operation succeeded when releasing
 `,
 	"health": `Usage: sb health
 

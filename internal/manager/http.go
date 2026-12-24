@@ -124,6 +124,38 @@ func serveQuiesceAPI(w http.ResponseWriter, r *http.Request, quiescer *Quiescer)
 		return
 	}
 	switch r.URL.Path {
+	case "/v1/quiesce/preview":
+		var request QuiesceRequest
+		if err := decodeAPIRequest(w, r, &request); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if request.Consistency != "stop" {
+			http.Error(w, "only stop consistency can be quiesced", http.StatusForbidden)
+			return
+		}
+		if err := request.Validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		preview, err := quiescer.Preview(r.Context(), request)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrTargetBusy), errors.Is(err, ErrServiceNoLongerConsumesTarget):
+				http.Error(w, err.Error(), http.StatusConflict)
+			case errors.Is(err, ErrLimitReached):
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, err.Error(), http.StatusTooManyRequests)
+			case errors.Is(err, ErrOwnedService):
+				http.Error(w, err.Error(), http.StatusForbidden)
+			case errors.Is(err, context.DeadlineExceeded):
+				http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			default:
+				http.Error(w, err.Error(), http.StatusBadGateway)
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, preview)
 	case "/v1/quiesce":
 		var request QuiesceRequest
 		if err := decodeAPIRequest(w, r, &request); err != nil {
@@ -159,6 +191,24 @@ func serveQuiesceAPI(w http.ResponseWriter, r *http.Request, quiescer *Quiescer)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"lease": lease.ID, "ttl_seconds": secondsRemaining(lease.ExpiresAt),
+			"max_until": lease.MaxUntil, "services": lease.Services,
+		})
+	case "/v1/lease":
+		var request struct {
+			Lease string `json:"lease"`
+		}
+		if err := decodeAPIRequest(w, r, &request); err != nil || request.Lease == "" {
+			http.Error(w, "lease is required", http.StatusBadRequest)
+			return
+		}
+		lease, err := quiescer.InspectLease(request.Lease)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"lease": lease.ID, "target": lease.Target, "node_id": lease.NodeID,
+			"purpose": lease.Purpose, "expires_at": lease.ExpiresAt,
 			"max_until": lease.MaxUntil, "services": lease.Services,
 		})
 	case "/v1/renew":

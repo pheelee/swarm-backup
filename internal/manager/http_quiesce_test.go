@@ -54,6 +54,53 @@ func TestQuiesceHTTPAcquireRenewAndRelease(t *testing.T) {
 	}
 }
 
+func TestQuiescePreviewDoesNotMutateAndLeaseCanBeInspected(t *testing.T) {
+	client := newFakeQuiesceClient(replicatedQuiesceService(3))
+	quiescer := newTestQuiescer(t, client, time.Second)
+	handler, err := NewHandlerWithQuiescer("token", quiescer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := validQuiesceRequest()
+	body, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := apiRequest(handler, http.MethodPost, "/v1/quiesce/preview", "token", body)
+	if response.Code != http.StatusOK {
+		t.Fatalf("preview status=%d body=%s", response.Code, response.Body.String())
+	}
+	var preview QuiescePreview
+	if err := json.Unmarshal(response.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Target != request.Target || preview.NodeID != request.NodeID || len(preview.Services) != 1 || preview.Services[0].Action != "scale replicated service from 3 replicas to 0" {
+		t.Fatalf("preview=%+v", preview)
+	}
+	service := client.services["service-id"]
+	if got := *service.Spec.Mode.Replicated.Replicas; got != 3 || hasQuiesceRecord(service.Spec.Labels) || client.updates != 0 {
+		t.Fatalf("preview mutated service: replicas=%d labels=%v updates=%d", got, service.Spec.Labels, client.updates)
+	}
+	lease, err := quiescer.Quiesce(t.Context(), request)
+	if err != nil {
+		t.Fatalf("preview reserved the target: %v", err)
+	}
+	response = apiRequest(handler, http.MethodPost, "/v1/lease", "token", []byte(`{"lease":"`+lease.ID+`"}`))
+	if response.Code != http.StatusOK {
+		t.Fatalf("inspect status=%d body=%s", response.Code, response.Body.String())
+	}
+	var inspected map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &inspected); err != nil {
+		t.Fatal(err)
+	}
+	if inspected["target"] != request.Target || inspected["purpose"] != request.Purpose {
+		t.Fatalf("inspected lease=%+v", inspected)
+	}
+	if err := quiescer.Release(t.Context(), lease.ID, "ok"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQuiesceHTTPRejectsInvalidAndOwnedRequests(t *testing.T) {
 	service := replicatedQuiesceService(1)
 	service.Spec.TaskTemplate.ContainerSpec.Labels = map[string]string{

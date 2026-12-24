@@ -51,6 +51,19 @@ type DuplicateStatus struct {
 	SnapshotCounts map[string]int
 }
 
+type ForgetPreview struct {
+	Target    string `json:"target"`
+	Kind      string `json:"kind"`
+	Retention string `json:"retention,omitempty"`
+	Output    string `json:"output"`
+}
+
+type PreviewReport struct {
+	SnapshotCount int             `json:"snapshot_count"`
+	Operations    []ForgetPreview `json:"forget_operations"`
+	PruneNote     string          `json:"prune_note"`
+}
+
 type Analysis struct {
 	Stale      []TargetStatus
 	Duplicates []DuplicateStatus
@@ -199,6 +212,62 @@ func CheckDataSubset(now time.Time, total int) (int, error) {
 	return int(subset) + 1, nil
 }
 
+func Preview(ctx context.Context, cfg config.Config, client Restic) (PreviewReport, error) {
+	if ctx == nil || client == nil {
+		return PreviewReport{}, errors.New("prune preview requires a context and restic client")
+	}
+	messages, err := client.RunJSON(ctx, "snapshots", "--tag", "sb", "--json")
+	if err != nil {
+		return PreviewReport{}, fmt.Errorf("list repository snapshots for prune preview: %w", err)
+	}
+	snapshots, err := ParseSnapshots(messages)
+	if err != nil {
+		return PreviewReport{}, fmt.Errorf("parse snapshots for prune preview: %w", err)
+	}
+	report := PreviewReport{
+		SnapshotCount: len(snapshots),
+		Operations:    make([]ForgetPreview, 0),
+		PruneNote:     "This preview lists snapshots the retention rules would forget. Restic pack compaction is not run and reclaimed bytes are not estimated.",
+	}
+	for _, plan := range RetentionPlans(snapshots) {
+		args := backupForgetArgs(plan)
+		args = append(args, "--dry-run")
+		result, err := client.Run(ctx, "forget", args...)
+		if err != nil {
+			return PreviewReport{}, fmt.Errorf("preview backup retention for %s: %w", plan.Target, err)
+		}
+		report.Operations = append(report.Operations, ForgetPreview{
+			Target: plan.Target, Kind: string(snapshot.KindBackup), Retention: plan.Retention.String(), Output: strings.TrimSpace(string(result.Stdout)),
+		})
+	}
+	for _, target := range safetyTargets(snapshots) {
+		args := safetyForgetArgs(target, cfg.SafetyKeep)
+		args = append(args, "--dry-run")
+		result, err := client.Run(ctx, "forget", args...)
+		if err != nil {
+			return PreviewReport{}, fmt.Errorf("preview safety retention for %s: %w", target, err)
+		}
+		report.Operations = append(report.Operations, ForgetPreview{
+			Target: target, Kind: string(snapshot.KindSafety), Output: strings.TrimSpace(string(result.Stdout)),
+		})
+	}
+	return report, nil
+}
+
+func backupForgetArgs(plan RetentionPlan) []string {
+	return []string{
+		"--tag", "sb,target=" + plan.Target + ",kind=backup",
+		"--group-by", "paths",
+		"--keep-daily", strconv.Itoa(plan.Retention.Daily),
+		"--keep-weekly", strconv.Itoa(plan.Retention.Weekly),
+		"--keep-last", "1",
+	}
+}
+
+func safetyForgetArgs(target string, safetyKeep time.Duration) []string {
+	return []string{"--tag", "sb,target=" + target + ",kind=safety", "--keep-within", resticDuration(safetyKeep)}
+}
+
 func (s *Service) Run(ctx context.Context) (Analysis, error) {
 	if s == nil || s.Restic == nil || s.Alerts == nil || s.Logger == nil {
 		return Analysis{}, errors.New("prune service is not initialized")
@@ -241,23 +310,13 @@ func (s *Service) Run(ctx context.Context) (Analysis, error) {
 
 	var operationErrors []error
 	for _, plan := range RetentionPlans(snapshots) {
-		args := []string{
-			"--tag", "sb,target=" + plan.Target + ",kind=backup",
-			"--group-by", "paths",
-			"--keep-daily", strconv.Itoa(plan.Retention.Daily),
-			"--keep-weekly", strconv.Itoa(plan.Retention.Weekly),
-			"--keep-last", "1",
-		}
-		if _, err := s.Restic.Run(ctx, "forget", args...); err != nil {
+		if _, err := s.Restic.Run(ctx, "forget", backupForgetArgs(plan)...); err != nil {
 			operationErrors = append(operationErrors, fmt.Errorf("forget backups for %s: %w", plan.Target, err))
 			s.notify(ctx, alerts.PruneFailed, plan.Target, err)
 		}
 	}
 	for _, target := range safetyTargets(snapshots) {
-		if _, err := s.Restic.Run(ctx, "forget",
-			"--tag", "sb,target="+target+",kind=safety",
-			"--keep-within", resticDuration(s.Config.SafetyKeep),
-		); err != nil {
+		if _, err := s.Restic.Run(ctx, "forget", safetyForgetArgs(target, s.Config.SafetyKeep)...); err != nil {
 			operationErrors = append(operationErrors, fmt.Errorf("forget safety copies for %s: %w", target, err))
 			s.notify(ctx, alerts.PruneFailed, target, err)
 		}

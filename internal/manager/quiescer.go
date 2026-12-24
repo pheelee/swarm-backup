@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +170,74 @@ func (q *Quiescer) Quiesce(ctx context.Context, request QuiesceRequest) (Lease, 
 	}
 	lease.Services = serviceIDs
 	return lease, nil
+}
+
+type QuiesceServiceImpact struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Action string `json:"action"`
+}
+
+type QuiescePreview struct {
+	Target   string                 `json:"target"`
+	NodeID   string                 `json:"node_id"`
+	Purpose  string                 `json:"purpose"`
+	Services []QuiesceServiceImpact `json:"services"`
+}
+
+func (q *Quiescer) Preview(ctx context.Context, request QuiesceRequest) (QuiescePreview, error) {
+	if err := request.Validate(); err != nil {
+		return QuiescePreview{}, err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, err := q.client.NodeInspect(ctx, request.NodeID); err != nil {
+		return QuiescePreview{}, fmt.Errorf("inspect quiesce node %q: %w", request.NodeID, err)
+	}
+	if err := q.leases.CheckAvailable(request.Target); err != nil {
+		return QuiescePreview{}, err
+	}
+	services, err := q.client.ServiceList(ctx, swarm.ServiceListOptions{})
+	if err != nil {
+		return QuiescePreview{}, fmt.Errorf("list services for quiesce preview: %w", err)
+	}
+	volumeName := strings.TrimPrefix(request.Target, "volume:")
+	for _, service := range services {
+		if isBackupService(service) && consumesVolume(service, volumeName) {
+			return QuiescePreview{}, fmt.Errorf("%w %s", ErrOwnedService, service.ID)
+		}
+	}
+	preview := QuiescePreview{Target: request.Target, NodeID: request.NodeID, Purpose: request.Purpose, Services: make([]QuiesceServiceImpact, 0)}
+	for _, service := range FindConsumingServices(services, volumeName) {
+		if hasQuiesceRecord(service.Spec.Labels) {
+			return QuiescePreview{}, fmt.Errorf("service %s already carries quiesce state; recovery is required", service.ID)
+		}
+		record, _, err := makeQuiesceChange(service, request)
+		if err != nil {
+			return QuiescePreview{}, err
+		}
+		if record.Kind == "" {
+			continue
+		}
+		name := service.Spec.Annotations.Name
+		if name == "" {
+			name = service.ID
+		}
+		impact := QuiesceServiceImpact{ID: service.ID, Name: name}
+		switch record.Kind {
+		case "replicas":
+			impact.Action = fmt.Sprintf("scale replicated service from %d replicas to 0", *record.Prev)
+		case "constraint":
+			impact.Action = "add placement constraint " + record.Added
+		}
+		preview.Services = append(preview.Services, impact)
+	}
+	sort.Slice(preview.Services, func(i, j int) bool { return preview.Services[i].ID < preview.Services[j].ID })
+	return preview, nil
+}
+
+func (q *Quiescer) InspectLease(leaseID string) (Lease, error) {
+	return q.leases.Lookup(leaseID)
 }
 
 func (q *Quiescer) Renew(leaseID string) (Lease, error) {

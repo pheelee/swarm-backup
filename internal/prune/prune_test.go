@@ -281,6 +281,31 @@ func TestRunAlertsStaleAndDuplicateTargetsWithoutFailingForAlertDelivery(t *test
 	}
 }
 
+func TestPreviewUsesNonMutatingRetentionCommands(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	backup := testSnapshot(t, "backup-id", "volume:db", "node-a", snapshot.KindBackup, now, 1, config.Retention{Daily: 3, Weekly: 2})
+	safety := testSnapshot(t, "safety-id", "volume:db", "node-a", snapshot.KindSafety, now, 1, config.Retention{Daily: 3, Weekly: 2})
+	client := &fakeRestic{messages: []json.RawMessage{snapshotMessage(t, backup), snapshotMessage(t, safety)}}
+	report, err := Preview(context.Background(), config.Config{SafetyKeep: 30 * 24 * time.Hour}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.SnapshotCount != 2 || len(report.Operations) != 2 {
+		t.Fatalf("preview report=%+v", report)
+	}
+	if len(client.commands) != 3 || !strings.HasPrefix(client.commands[0], "snapshots ") ||
+		!strings.Contains(client.commands[1], "forget --tag sb,target=volume:db,kind=backup") ||
+		!strings.Contains(client.commands[1], "--keep-daily 3 --keep-weekly 2 --keep-last 1 --dry-run") ||
+		!strings.Contains(client.commands[2], "--keep-within 30d --dry-run") {
+		t.Fatalf("preview commands=%q", client.commands)
+	}
+	for _, command := range client.commands {
+		if strings.HasPrefix(command, "unlock") || strings.HasPrefix(command, "prune") || strings.Contains(command, "--prune") {
+			t.Fatalf("preview invoked a mutating restic operation: %q", command)
+		}
+	}
+}
+
 func TestParseSnapshotsRejectsMalformedTagsAndDuplicateIDs(t *testing.T) {
 	bad := json.RawMessage(`{"id":"one","time":"2026-12-11T00:00:00Z","tags":["sb"]}`)
 	if _, err := ParseSnapshots([]json.RawMessage{bad}); err == nil {
