@@ -169,9 +169,35 @@ for command behavior and acceptance criteria.
 
 ## Web UI
 
-The optional `swarm-backup-ui` service provides OIDC-authenticated views and is under active development. The current T45 implementation enables backup, restore, relabel, forget, prune-now, quiesce, and lease release through fixed `sb` CLI argument sets with server-side role checks, short-lived repeated preflights, and a required confirmation checkbox. `sb prune --dry-run` previews snapshot retention removals without changing the repository; it does not estimate reclaimed bytes. Quiesce leases created from the UI are manager-controlled and expire automatically unless released or renewed with `sb quiesce renew <lease>`; the UI does not renew manual leases. Configure `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID`, `SB_OIDC_CLIENT_SECRET_FILE`, `SB_OIDC_REDIRECT_URL`, and `SB_OIDC_ROLE_CLAIM`; deploy behind HTTPS with `SB_UI_IMAGE` pinned. The UI uses the existing repository, S3, alert-delivery, and manager-token secrets required by the fixed CLI paths; secret values are never returned to the browser. Review the role matrix and service limitations in the [UI specification](docs/spec/requirements.md#r22-web-ui).
+The optional `swarm-backup-ui` service provides OIDC-authenticated views and write actions through fixed `sb` CLI argument sets. It uses server-side role checks, short-lived repeated preflights, and a required confirmation checkbox for backup, restore, relabel, forget, prune, quiesce, and release. `sb prune --dry-run` previews snapshot retention removals without changing the repository; it does not estimate reclaimed bytes. Quiesce leases created from the UI are manager-controlled and expire automatically unless released or renewed with `sb quiesce renew <lease>`; the UI does not renew manual leases.
 
-**Security warning:** T45 mounts the manager's Docker socket into the UI container so it can start the existing Swarm jobs. This grants effectively unrestricted Docker/Swarm control; `:ro`, non-root UID, and dropped Linux capabilities do not reduce that access. OIDC roles constrain normal requests only, not a compromised UI process. Treat UI compromise as Swarm compromise and deploy only for trusted administrators behind the configured HTTPS proxy.
+### UI deployment
+
+1. Create the OIDC client secret in an external Swarm secret:
+
+   ```sh
+   docker secret create sb_oidc_client_secret /secure/path/oidc-client-secret
+   ```
+
+2. Register an HTTPS redirect URI with the provider for the deployed external URL, normally `https://<ui-host>/auth/callback`.
+3. Set an exact named role claim and role values at the provider so the UI receives `Viewer`, `Operator`, or `Admin`. The claim key is configurable with `SB_OIDC_ROLE_CLAIM` and defaults to `roles`; matching is exact and case-sensitive. A missing role denies UI access.
+4. Deploy behind an existing external HTTPS reverse proxy. The UI itself expects no TLS termination and should be reachable by the proxy over the configured internal network.
+5. Pin `SB_UI_IMAGE` to a verified tag or digest. Also set `SB_IMAGE` for job creation and `SB_JOB_IMAGE`; for normal deployments set `SB_JOB_IMAGE=$SB_IMAGE`.
+
+   ```sh
+   export SB_UI_IMAGE=ghcr.io/pheelee/swarm-backup-ui:<pinned-tag-or-digest>
+   export SB_IMAGE=ghcr.io/pheelee/swarm-backup:<pinned-tag-or-digest>
+   export SB_JOB_IMAGE="$SB_IMAGE"
+   export SB_OIDC_ISSUER=https://identity.example/
+   export SB_OIDC_CLIENT_ID=swarm-backup-ui
+   export SB_OIDC_REDIRECT_URL=https://backup.example/auth/callback
+   export SB_OIDC_ROLE_CLAIM=roles
+   docker stack deploy --compose-file backup-stack.yml swarm-backup
+   ```
+
+The stack pins the UI to a manager, mounts the local Docker socket read-only, drops Linux capabilities, runs as non-root UID `65532`, serves static assets from the scratch image, and joins `sb-control` and `s3`. It requires the existing repository/S3, alert-delivery, manager-token, and OIDC-client secrets. It has no application database or persistent UI state.
+
+**Security warning:** T45 mounts the manager’s Docker socket into the UI container so it can execute the fixed `sb` CLI paths. This grants effectively unrestricted Docker/Swarm control; `:ro`, non-root UID, and dropped Linux capabilities do not reduce that access. OIDC roles constrain normal requests only, not a compromised UI process. Treat UI compromise as Swarm compromise and deploy only for trusted administrators behind the configured HTTPS proxy. Review the role matrix and service limitations in the [UI specification](docs/spec/requirements.md#r22-web-ui).
 
 ## Safety and limitations
 

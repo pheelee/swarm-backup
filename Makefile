@@ -21,3 +21,6 @@ integration:
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+ui-stack-check:
+	go run ./internal/ui/stackcheck

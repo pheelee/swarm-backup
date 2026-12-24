@@ -62,6 +62,17 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=out
+      - name: Verify UI static assets and CLI binary
+        if: matrix.target == 'swarm-backup-ui' && matrix.arch == 'amd64'
+        run: |
+          set -eu
+          test -f out/opt/swarm-backup-ui/index.html
+          test -f out/opt/swarm-backup-ui/app.js
+          test -f out/opt/swarm-backup-ui/app.css
+          test -f out/opt/swarm-backup-ui/theme.js
+          test -x out/usr/local/bin/sb
+          test -x out/usr/local/bin/sb-ui
+          out/usr/local/bin/sb-ui health
       - name: Verify binary architecture
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -73,7 +84,7 @@ jobs:
           elif [ "${IMAGE_TARGET}" = "swarm-backup-manager" ]; then
             binaries="out/usr/local/bin/sb-manager"
           else
-            binaries="out/usr/local/bin/sb-ui out/usr/local/bin/restic"
+            binaries="out/usr/local/bin/sb-ui out/usr/local/bin/sb out/usr/local/bin/restic"
           fi
           for binary in ${binaries}; do
             machine="$(readelf -h "${binary}" | sed -n 's/.*Machine: *//p')"
