@@ -22,6 +22,7 @@ import (
 	"github.com/pheelee/swarm-backup/internal/config"
 	"github.com/pheelee/swarm-backup/internal/failure"
 	"github.com/pheelee/swarm-backup/internal/repository"
+	"github.com/pheelee/swarm-backup/internal/snapshot"
 	"golang.org/x/oauth2"
 )
 
@@ -746,18 +747,60 @@ func (s *Server) evictOldestCacheLocked() {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	value, refresh, err := s.cached(r.Context(), r, "status", func(ctx context.Context) (any, error) {
-		targets, err := s.repo.List(ctx)
-		if err != nil {
-			return nil, err
+	metadataOnly := r.URL.Query().Get("metadata") == "1"
+	cacheKey := "status"
+	if metadataOnly {
+		cacheKey += ":metadata"
+	}
+	value, refresh, err := s.cached(r.Context(), r, cacheKey, func(ctx context.Context) (any, error) {
+		readCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var targets []repository.TargetInfo
+		var summary RepositorySummary
+		var targetErr, summaryErr error
+		var reads sync.WaitGroup
+		reads.Add(2)
+		go func() {
+			defer reads.Done()
+			if metadataOnly {
+				targets, targetErr = s.repo.ListMetadata(readCtx)
+			} else {
+				targets, targetErr = s.repo.List(readCtx)
+			}
+			if targetErr != nil {
+				cancel()
+			}
+		}()
+		go func() {
+			defer reads.Done()
+			if metadataOnly {
+				summary.ID, summaryErr = s.repo.RepositoryID(readCtx)
+			} else {
+				summary, summaryErr = s.repo.Summary(readCtx)
+			}
+			if summaryErr != nil {
+				cancel()
+			}
+		}()
+		reads.Wait()
+		if targetErr != nil {
+			if errors.Is(targetErr, context.Canceled) && summaryErr != nil {
+				return nil, summaryErr
+			}
+			return nil, targetErr
 		}
-		summary, err := s.repo.Summary(ctx)
-		if err != nil {
-			return nil, err
+		if summaryErr != nil {
+			return nil, summaryErr
 		}
 		stale, duplicate, snapshots := 0, 0, 0
+		targetDetails := make([]map[string]any, 0, len(targets))
 		var latest *time.Time
 		for _, target := range targets {
+			detail := targetResponse(target)
+			if metadataOnly {
+				detail["size_bytes"] = nil
+			}
+			targetDetails = append(targetDetails, detail)
 			snapshots += target.SnapshotCount
 			if target.Stale {
 				stale++
@@ -770,7 +813,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 				latest = &last
 			}
 		}
-		return map[string]any{"repository": "connected", "repository_id": summary.ID, "repository_size_bytes": summary.SizeBytes, "targets": len(targets), "stale": stale, "duplicates": duplicate, "snapshot_count": snapshots, "last_backup": latest, "last_check": nil}, nil
+		var size any = summary.SizeBytes
+		if metadataOnly {
+			size = nil
+		}
+		return map[string]any{"repository": "connected", "repository_id": summary.ID, "repository_size_bytes": size, "targets": len(targets), "target_details": targetDetails, "stale": stale, "duplicates": duplicate, "snapshot_count": snapshots, "last_backup": latest, "last_check": nil}, nil
 	})
 	if err != nil {
 		s.repositoryError(w, err, refresh)
@@ -779,14 +826,29 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, value, nil, refresh)
 }
 func (s *Server) targets(w http.ResponseWriter, r *http.Request) {
-	value, refresh, err := s.cached(r.Context(), r, "targets", func(ctx context.Context) (any, error) {
-		targets, err := s.repo.List(ctx)
+	metadataOnly := r.URL.Query().Get("metadata") == "1"
+	cacheKey := "targets"
+	if metadataOnly {
+		cacheKey += ":metadata"
+	}
+	value, refresh, err := s.cached(r.Context(), r, cacheKey, func(ctx context.Context) (any, error) {
+		var targets []repository.TargetInfo
+		var err error
+		if metadataOnly {
+			targets, err = s.repo.ListMetadata(ctx)
+		} else {
+			targets, err = s.repo.List(ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
 		result := make([]map[string]any, 0, len(targets))
 		for _, target := range targets {
-			result = append(result, targetResponse(target))
+			detail := targetResponse(target)
+			if metadataOnly {
+				detail["size_bytes"] = nil
+			}
+			result = append(result, detail)
 		}
 		return result, nil
 	})
@@ -828,7 +890,17 @@ func (s *Server) targetRoute(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusBadRequest, "INVALID_TARGET", "Invalid target", Refresh{})
 			return
 		}
-		value, refresh, err := s.cached(r.Context(), r, "snapshots:"+target, func(ctx context.Context) (any, error) { return s.snapshotList(ctx, target) })
+		metadataOnly := r.URL.Query().Get("metadata") == "1"
+		cacheKey := "snapshots:" + target
+		if metadataOnly {
+			cacheKey += ":metadata"
+		}
+		value, refresh, err := s.cached(r.Context(), r, cacheKey, func(ctx context.Context) (any, error) {
+			if metadataOnly {
+				return s.snapshotMetadataList(ctx, target)
+			}
+			return s.snapshotList(ctx, target)
+		})
 		if errors.Is(err, errTargetNotFound) {
 			s.writeError(w, http.StatusNotFound, "TARGET_NOT_FOUND", "Volume not found", refresh)
 			return
@@ -890,6 +962,32 @@ func (s *Server) snapshotList(ctx context.Context, target string) (any, error) {
 	}
 	return map[string]any{"snapshots": result, "retention": retention}, nil
 }
+func (s *Server) snapshotMetadataList(ctx context.Context, target string) (any, error) {
+	snapshots, err := s.repo.SnapshotMetadata(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if len(snapshots) == 0 {
+		return nil, errTargetNotFound
+	}
+	result := make([]map[string]any, 0, len(snapshots))
+	var latestBackup *repository.SnapshotInfo
+	for i := range snapshots {
+		item := &snapshots[i]
+		response := snapshotResponse(*item)
+		response["size_bytes"] = nil
+		result = append(result, response)
+		if item.Kind == snapshot.KindBackup && (latestBackup == nil || item.Time.After(latestBackup.Time)) {
+			latestBackup = item
+		}
+	}
+	var retention any
+	if latestBackup != nil {
+		retention = latestBackup.Retention.String()
+	}
+	return map[string]any{"snapshots": result, "retention": retention}, nil
+}
+
 func snapshotResponse(item repository.SnapshotInfo) map[string]any {
 	var volumeCreated any
 	if item.VolumeCreated > 0 {

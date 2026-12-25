@@ -26,6 +26,8 @@ jobs:
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
       - name: Lint, test, and build
         run: make lint test build
+      - name: Test static UI interactions
+        run: node --test internal/ui/testdata/app.test.cjs
       - name: Cross-build arm64 binaries
         run: GOARCH=arm64 go build ./...
 

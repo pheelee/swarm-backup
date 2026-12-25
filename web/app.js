@@ -26,7 +26,7 @@ const formatUTC = value => {
   return Number.isNaN(date.getTime()) ? 'unknown time' : `${date.toLocaleString(undefined, {timeZone:'UTC'})} UTC`;
 };
 const formatBytes = value => {
-  if (!Number.isFinite(Number(value)) || Number(value) < 0) return '—';
+  if (value === undefined || value === null || value === '' || !Number.isFinite(Number(value)) || Number(value) < 0) return '—';
   const size = Number(value);
   if (size === 0) return '0 B';
   const units = ['B','KB','MB','GB','TB','PB'];
@@ -57,6 +57,7 @@ let selectedSnapshot = '';
 let volumeSnapshots = null;
 let volumeRetention = null;
 let requestSequence = 0;
+let repositorySizeController = null;
 let pendingAction = null;
 let actionPreflight = null;
 let actionController = null;
@@ -78,18 +79,31 @@ try { applyTheme(localStorage.getItem('swarm-backup-theme') || 'system'); } catc
 themeSelect.addEventListener('change', event => applyTheme(event.target.value));
 document.querySelectorAll('[data-icon]').forEach(element => { element.innerHTML = svg(element.dataset.icon); });
 
-async function load(path, forceRefresh = false) {
+async function load(path, forceRefresh = false, timeoutMs = 30000, signal = null) {
   if (forceRefresh) path += `${path.includes('?') ? '&' : '?'}refresh=1`;
-  const response = await fetch(path, {credentials: 'same-origin', headers: {Accept: 'application/json'}});
-  const type = response.headers.get('content-type') || '';
-  if (!type.includes('application/json')) throw new Error('This view is not available yet.');
-  const body = await response.json();
-  if (!response.ok) {
-    const error = new Error(body.error?.message || 'Unable to load this view.');
-    error.refresh = body.refresh;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, {once:true});
+  const timeout = setTimeout(abort, timeoutMs);
+  try {
+    const response = await fetch(path, {credentials: 'same-origin', headers: {Accept: 'application/json'}, signal: controller.signal});
+    const type = response.headers.get('content-type') || '';
+    if (!type.includes('application/json')) throw new Error('This view is not available yet.');
+    const body = await response.json();
+    if (!response.ok) {
+      const error = new Error(body.error?.message || 'Unable to load this view.');
+      error.refresh = body.refresh;
+      throw error;
+    }
+    return body;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error(`${path.split('?')[0]} timed out. Check repository connectivity and try refreshing.`);
     throw error;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
   }
-  return body;
 }
 function items(data, key) {
   if (Array.isArray(data)) return data;
@@ -98,6 +112,12 @@ function items(data, key) {
 }
 function metric(icon, label, value, note) {
   return `<div class="metric"><div class="metric-label">${svg(icon)}${escapeHTML(label)}</div><div class="metric-value">${display(value)}</div><div class="metric-note">${escapeHTML(note)}</div></div>`;
+}
+function repositoryMetric(size, id) {
+  const shortID = typeof id === 'string' && id.length > 8 ? `${id.slice(0, 8)}…` : id;
+  const note = shortID ? `ID ${shortID}` : 'Used by swarm-backup';
+  const state = size === undefined || size === null ? ' · Calculating…' : '';
+  return `<div class="metric"><div class="metric-label">${svg('repository')}Repository size</div><div class="metric-value" id="repository-size">${formatBytes(size)}</div><div class="metric-note">${escapeHTML(note)}<span id="repository-size-state" aria-live="polite">${escapeHTML(state)}</span></div></div>`;
 }
 function badge(status) {
   const label = String(status || 'Unknown');
@@ -164,12 +184,13 @@ function nodeTable(nodes) {
 }
 function dashboard(status, targets, repository, check) {
   const data = status?.data || {};
-  const allTargets = items(targets?.data, 'targets');
+  const allTargets = items(data.target_details, 'targets') ?? items(targets?.data, 'targets');
   const checkData = check?.data || {};
   const repoData = repository?.data || {};
   const stale = data.stale;
   const size = data.repository_size_bytes ?? repoData.size_bytes;
-  return `<div class="metrics">${metric('volumes','Volumes', data.targets ?? allTargets?.length, 'Backup targets')}${metric('snapshots','Snapshots', data.snapshot_count, 'Available snapshots')}${metric('repository','Repository size', formatBytes(size), repoData.id ? `ID ${repoData.id}` : 'Used by swarm-backup')}${metric('alert','Stale volumes', stale, stale === 0 ? 'No stale targets' : 'Needs attention')}${metric('nodes','Duplicates', data.duplicates, 'Detected active copies')}${metric('check','Data check', checkData.status || 'unknown', checkData.last_check ? `Last ${formatTime(checkData.last_check)}` : 'No check history available')}</div>${volumeList(allTargets)}`;
+  const repositoryID = data.repository_id ?? repoData.id;
+  return `<div class="metrics">${metric('volumes','Volumes', data.targets ?? allTargets?.length, 'Backup targets')}${metric('snapshots','Snapshots', data.snapshot_count, 'Available snapshots')}${repositoryMetric(size, repositoryID)}${metric('alert','Stale volumes', stale, stale === 0 ? 'No stale targets' : 'Needs attention')}${metric('nodes','Duplicates', data.duplicates, 'Detected active copies')}${metric('check','Data check', checkData.status || 'unknown', checkData.last_check ? `Last ${formatTime(checkData.last_check)}` : 'No check history available')}</div>${volumeList(allTargets)}`;
 }
 function renderVolumeTimeline() {
   const actions = [{name:'backup',label:'Backup now',role:'Operator'}];
@@ -190,7 +211,9 @@ function repositoryView(repository, check, status) {
   const health = check?.data || {};
   const summary = status?.data || {};
   const healthCard = `<div class="health-state"><span class="health-dot unknown"></span><div><strong>Integrity-check history ${escapeHTML(health.status || 'unknown')}</strong><p>${escapeHTML(health.detail || 'No durable check history is available.')}</p></div></div>`;
-  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(repo.id || summary.repository_id)}</dd></div><div><dt>Repository size</dt><dd>${formatBytes(repo.size_bytes ?? summary.repository_size_bytes)}</dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
+  const size = repo.size_bytes ?? summary.repository_size_bytes;
+  const sizeState = size === undefined || size === null ? 'Calculating…' : '';
+  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(repo.id || summary.repository_id)}</dd></div><div><dt>Repository size</dt><dd><span id="repository-size">${formatBytes(size)}</span> <small id="repository-size-state" aria-live="polite">${escapeHTML(sizeState)}</small></dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
   return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
 }
 function setAvatarFallback() {
@@ -235,8 +258,32 @@ document.addEventListener('keydown', event => { if (event.key === 'Escape' && !u
 function showError(message) {
   content.innerHTML = `<div class="panel"><div class="error-state"><strong>Unable to load this view</strong>${escapeHTML(message)}<p class="empty-note">Check your connection or try refreshing.</p></div></div>`;
 }
+async function loadRepositorySize(sequence, forceRefresh) {
+  const controller = new AbortController();
+  repositorySizeController = controller;
+  try {
+    const result = await load('/api/v1/repository', forceRefresh, 120000, controller.signal);
+    if (sequence !== requestSequence) return;
+    const value = content.querySelector('#repository-size');
+    const state = content.querySelector('#repository-size-state');
+    if (value) value.textContent = formatBytes(result.data?.size_bytes);
+    if (state) {
+      const message = result.data?.size_bytes == null ? 'Size unavailable' : result.refresh?.stale ? 'Cached size' : '';
+      state.textContent = message && currentView === 'dashboard' ? ` · ${message}` : message;
+      if (result.refresh?.refreshed_at) state.title = `Size refreshed ${formatUTC(result.refresh.refreshed_at)}`;
+    }
+  } catch (_) {
+    if (sequence !== requestSequence) return;
+    const state = content.querySelector('#repository-size-state');
+    if (state) state.textContent = currentView === 'dashboard' ? ' · Size unavailable' : 'Size unavailable';
+  } finally {
+    if (repositorySizeController === controller) repositorySizeController = null;
+  }
+}
 async function view(name, forceRefresh = false) {
   if (!labels[name]) return;
+  if (repositorySizeController) repositorySizeController.abort();
+  repositorySizeController = null;
   currentView = name;
   const sequence = ++requestSequence;
   const previousContent = content.innerHTML;
@@ -260,25 +307,26 @@ async function view(name, forceRefresh = false) {
   try {
     let body;
     let rendered;
+    let needsRepositorySize = false;
     if (name === 'dashboard') {
-      const responses = await Promise.allSettled([
-        load('/api/v1/status', forceRefresh), load('/api/v1/targets', forceRefresh),
-        load('/api/v1/repository', forceRefresh), load('/api/v1/repository/check', forceRefresh),
+      const [status, check] = await Promise.all([
+        load('/api/v1/status?metadata=1', forceRefresh), load('/api/v1/repository/check', forceRefresh),
       ]);
-      if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
-      body = responses[0].value;
+      const targets = Array.isArray(status.data?.target_details) ? null : await load('/api/v1/targets?metadata=1', forceRefresh);
+      body = status;
       mockPreviewMode = body?.refresh?.source === 'mock';
-      rendered = dashboard(responses[0].value, responses[1].value, responses[2].value, responses[3].value);
+      rendered = dashboard(status, targets, null, check);
+      needsRepositorySize = status.data?.repository_size_bytes == null;
     } else if (name === 'repository') {
-      const responses = await Promise.allSettled([
-        load('/api/v1/repository', forceRefresh), load('/api/v1/repository/check', forceRefresh), load('/api/v1/status', forceRefresh),
+      const [status, check] = await Promise.all([
+        load('/api/v1/status?metadata=1', forceRefresh), load('/api/v1/repository/check', forceRefresh),
       ]);
-      if (responses.some(result => result.status === 'rejected')) throw responses.find(result => result.status === 'rejected').reason;
-      body = responses[2].value;
+      body = status;
       mockPreviewMode = body?.refresh?.source === 'mock';
-      rendered = repositoryView(responses[0].value, responses[1].value, responses[2].value);
+      rendered = repositoryView(null, check, status);
+      needsRepositorySize = status.data?.repository_size_bytes == null;
     } else {
-      const path = name === 'volume' ? `/api/v1/targets/${encodeURIComponent(selectedVolume)}/snapshots` : name === 'targets' ? '/api/v1/targets' : `/api/v1/${name}`;
+      const path = name === 'volume' ? `/api/v1/targets/${encodeURIComponent(selectedVolume)}/snapshots?metadata=1` : name === 'targets' ? '/api/v1/targets?metadata=1' : `/api/v1/${name}`;
       body = await load(path, forceRefresh);
       if (sequence !== requestSequence) return;
       mockPreviewMode = body?.refresh?.source === 'mock';
@@ -294,6 +342,7 @@ async function view(name, forceRefresh = false) {
     }
     if (sequence !== requestSequence) return;
     content.innerHTML = rendered;
+    if (needsRepositorySize) void loadRepositorySize(sequence, forceRefresh);
     previewNotice.hidden = body?.refresh?.source !== 'mock';
     if (body?.refresh?.refreshed_at) {
       const refreshed = formatUTC(body.refresh.refreshed_at);

@@ -80,6 +80,15 @@ func Initialize(ctx context.Context, client Restic) (bool, error) {
 }
 
 func (q *Queries) Snapshots(ctx context.Context, target string) ([]SnapshotInfo, error) {
+	return q.snapshots(ctx, target, true)
+}
+
+// SnapshotMetadata lists snapshots without calculating their raw-data sizes.
+func (q *Queries) SnapshotMetadata(ctx context.Context, target string) ([]SnapshotInfo, error) {
+	return q.snapshots(ctx, target, false)
+}
+
+func (q *Queries) snapshots(ctx context.Context, target string, includeSize bool) ([]SnapshotInfo, error) {
 	if q == nil || q.Restic == nil {
 		return nil, errors.New("repository query client is required")
 	}
@@ -104,9 +113,12 @@ func (q *Queries) Snapshots(ctx context.Context, target string) ([]SnapshotInfo,
 	})
 	result := make([]SnapshotInfo, 0, len(matching))
 	for _, item := range matching {
-		info, err := q.snapshotInfo(ctx, item)
-		if err != nil {
-			return nil, err
+		info := snapshotMetadata(item)
+		if includeSize {
+			info, err = q.snapshotInfo(ctx, item)
+			if err != nil {
+				return nil, err
+			}
 		}
 		result = append(result, info)
 	}
@@ -146,19 +158,34 @@ func validSnapshotID(id string) bool {
 	return true
 }
 
+func snapshotMetadata(item prune.Snapshot) SnapshotInfo {
+	return SnapshotInfo{
+		ID: item.ID, Time: item.Time, Node: item.Metadata.Node, Kind: item.Metadata.Kind,
+		Consistency: item.Metadata.Consistency, Retention: item.Metadata.Retention,
+		VolumeCreated: item.Metadata.VolumeCreated, Labels: cloneSnapshotLabels(item.Metadata.Labels), Root: cloneRootMetadata(item.Metadata.Root),
+	}
+}
+
 func (q *Queries) snapshotInfo(ctx context.Context, item prune.Snapshot) (SnapshotInfo, error) {
 	size, err := q.snapshotSize(ctx, item.ID)
 	if err != nil {
 		return SnapshotInfo{}, fmt.Errorf("read size for snapshot %s: %w", item.ID, err)
 	}
-	return SnapshotInfo{
-		ID: item.ID, Time: item.Time, Node: item.Metadata.Node, Kind: item.Metadata.Kind, Size: size,
-		Consistency: item.Metadata.Consistency, Retention: item.Metadata.Retention,
-		VolumeCreated: item.Metadata.VolumeCreated, Labels: cloneSnapshotLabels(item.Metadata.Labels), Root: cloneRootMetadata(item.Metadata.Root),
-	}, nil
+	info := snapshotMetadata(item)
+	info.Size = size
+	return info, nil
 }
 
 func (q *Queries) List(ctx context.Context) ([]TargetInfo, error) {
+	return q.list(ctx, true)
+}
+
+// ListMetadata lists target summaries without calculating raw-data sizes.
+func (q *Queries) ListMetadata(ctx context.Context) ([]TargetInfo, error) {
+	return q.list(ctx, false)
+}
+
+func (q *Queries) list(ctx context.Context, includeSize bool) ([]TargetInfo, error) {
 	if q == nil || q.Restic == nil {
 		return nil, errors.New("repository query client is required")
 	}
@@ -204,21 +231,27 @@ func (q *Queries) List(ctx context.Context) ([]TargetInfo, error) {
 			Duplicate:     duplicate[target],
 		}
 		var latest *prune.Snapshot
+		var latestBackup *prune.Snapshot
 		for i := range snapshots {
 			item := &snapshots[i]
 			if latest == nil || item.Time.After(latest.Time) {
 				latest = item
 			}
 			if item.Metadata.Kind == snapshot.KindBackup &&
-				(info.LastBackup == nil || item.Time.After(*info.LastBackup)) {
-				backupTime := item.Time
-				info.LastBackup = &backupTime
-				info.Node = item.Metadata.Node
-				info.Consistency = item.Metadata.Consistency
-				info.Retention = item.Metadata.Retention
-				info.Size, err = q.snapshotSize(ctx, item.ID)
+				(latestBackup == nil || item.Time.After(latestBackup.Time)) {
+				latestBackup = item
+			}
+		}
+		if latestBackup != nil {
+			backupTime := latestBackup.Time
+			info.LastBackup = &backupTime
+			info.Node = latestBackup.Metadata.Node
+			info.Consistency = latestBackup.Metadata.Consistency
+			info.Retention = latestBackup.Metadata.Retention
+			if includeSize {
+				info.Size, err = q.snapshotSize(ctx, latestBackup.ID)
 				if err != nil {
-					return nil, fmt.Errorf("read size for snapshot %s: %w", item.ID, err)
+					return nil, fmt.Errorf("read size for snapshot %s: %w", latestBackup.ID, err)
 				}
 			}
 		}

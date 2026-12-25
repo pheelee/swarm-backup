@@ -84,6 +84,55 @@ func TestListCombinesLatestBackupStaleAndDuplicateStatus(t *testing.T) {
 	}
 }
 
+func TestListReadsSizeOnlyForLatestBackup(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	oldest := repositorySnapshot(t, "oldest", "volume:db", "node-a", snapshot.KindBackup, now.Add(-3*time.Hour), 1)
+	middle := repositorySnapshot(t, "middle", "volume:db", "node-a", snapshot.KindBackup, now.Add(-2*time.Hour), 1)
+	latest := repositorySnapshot(t, "latest", "volume:db", "node-b", snapshot.KindBackup, now.Add(-time.Hour), 2)
+	safety := repositorySnapshot(t, "safety", "volume:db", "node-a", snapshot.KindSafety, now, 1)
+	client := &queryRestic{
+		snapshots: []json.RawMessage{queryMessage(t, oldest), queryMessage(t, middle), queryMessage(t, latest), queryMessage(t, safety)},
+		sizes:     map[string]int64{"latest": 123},
+	}
+	queries := &Queries{Restic: client, StaleAfter: 36 * time.Hour, Now: func() time.Time { return now }}
+	result, err := queries.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result) != 1 || result[0].Size != 123 || result[0].Node != "node-b" ||
+		result[0].LastBackup == nil || !result[0].LastBackup.Equal(latest.Time) {
+		t.Fatalf("unexpected target summary: %+v", result)
+	}
+	if got := strings.Join(client.calls, "|"); got != "snapshots|stats:latest" {
+		t.Fatalf("unexpected restic calls: %s", got)
+	}
+}
+
+func TestMetadataQueriesDoNotCalculateSizes(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	old := repositorySnapshot(t, "old", "volume:db", "node-a", snapshot.KindBackup, now.Add(-time.Hour), 1)
+	latest := repositorySnapshot(t, "latest", "volume:db", "node-b", snapshot.KindBackup, now, 2)
+	client := &queryRestic{snapshots: []json.RawMessage{queryMessage(t, old), queryMessage(t, latest)}}
+	queries := &Queries{Restic: client, StaleAfter: 36 * time.Hour, Now: func() time.Time { return now }}
+	targets, err := queries.ListMetadata(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Node != "node-b" || targets[0].SnapshotCount != 2 || targets[0].LastBackup == nil || !targets[0].LastBackup.Equal(now) {
+		t.Fatalf("unexpected metadata targets: %+v", targets)
+	}
+	snapshots, err := queries.SnapshotMetadata(context.Background(), "volume:db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 2 || snapshots[0].ID != "latest" || snapshots[1].ID != "old" {
+		t.Fatalf("unexpected metadata snapshots: %+v", snapshots)
+	}
+	if got := strings.Join(client.calls, "|"); got != "snapshots|snapshots" {
+		t.Fatalf("metadata unexpectedly calculated sizes: %s", got)
+	}
+}
+
 func TestListRejectsInvalidStats(t *testing.T) {
 	item := repositorySnapshot(t, "snapshot", "volume:db", "node-a", snapshot.KindBackup, time.Now(), 1)
 	client := &queryRestic{

@@ -134,6 +134,10 @@ func TestReadAPIsFormatRepositoryData(t *testing.T) {
 			if item["targets"] != float64(1) || item["snapshot_count"] != float64(2) || item["stale"] != float64(0) || item["repository_size_bytes"] != float64(1500) {
 				t.Fatalf("status=%+v", item)
 			}
+			details, ok := item["target_details"].([]any)
+			if !ok || len(details) != 1 || details[0].(map[string]any)["target"] != "volume:db" {
+				t.Fatalf("status target details=%#v", item["target_details"])
+			}
 		}},
 		{path: "/api/v1/targets", check: func(t *testing.T, b envelope) {
 			items, ok := b.Data.([]any)
@@ -187,6 +191,91 @@ func TestReadAPIsFormatRepositoryData(t *testing.T) {
 			}
 			test.check(t, body)
 		})
+	}
+}
+
+func TestMetadataRoutesSkipSizeQueries(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	target := repository.TargetInfo{Target: "volume:db", LastBackup: &now, Node: "worker-1", Size: 1234, SnapshotCount: 2, Retention: config.Retention{Daily: 7, Weekly: 4}}
+	backup := repository.SnapshotInfo{ID: "a1b2c3d4", Time: now, Node: "worker-1", Kind: snapshot.KindBackup, Size: 1234, Retention: target.Retention}
+	safety := repository.SnapshotInfo{ID: "e5f6a7b8", Time: now.Add(time.Hour), Node: "worker-1", Kind: snapshot.KindSafety, Size: 50}
+	repo := &fakeRepository{targets: []repository.TargetInfo{target}, snapshots: map[string][]repository.SnapshotInfo{"volume:db": {safety, backup}}, summary: RepositorySummary{ID: "full-repository-id", SizeBytes: 1500}}
+	s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+	addSession(s, "viewer", Viewer, now.Add(time.Hour))
+
+	status := serve(s, http.MethodGet, "/api/v1/status?metadata=1", "viewer")
+	if status.Code != http.StatusOK {
+		t.Fatalf("metadata status=%d body=%s", status.Code, status.Body.String())
+	}
+	data := decodeEnvelope(t, status).Data.(map[string]any)
+	details := data["target_details"].([]any)
+	if data["repository_id"] != "full-repository-id" || data["repository_size_bytes"] != nil || len(details) != 1 || details[0].(map[string]any)["size_bytes"] != nil {
+		t.Fatalf("metadata status=%+v", data)
+	}
+	if repo.metadataCalls != 1 || repo.idCalls != 1 || repo.summaryCalls != 0 {
+		t.Fatalf("status metadata calls=%d id=%d summary=%d", repo.metadataCalls, repo.idCalls, repo.summaryCalls)
+	}
+
+	targets := serve(s, http.MethodGet, "/api/v1/targets?metadata=1", "viewer")
+	if targets.Code != http.StatusOK || decodeEnvelope(t, targets).Data.([]any)[0].(map[string]any)["size_bytes"] != nil {
+		t.Fatalf("metadata targets=%s", targets.Body.String())
+	}
+	listCalls := repo.listCalls
+	timeline := serve(s, http.MethodGet, "/api/v1/targets/volume%3Adb/snapshots?metadata=1", "viewer")
+	if timeline.Code != http.StatusOK {
+		t.Fatalf("metadata timeline=%s", timeline.Body.String())
+	}
+	timelineData := decodeEnvelope(t, timeline).Data.(map[string]any)
+	items := timelineData["snapshots"].([]any)
+	if timelineData["retention"] != "7/4" || len(items) != 2 || items[0].(map[string]any)["size_bytes"] != nil {
+		t.Fatalf("metadata timeline=%+v", timelineData)
+	}
+	if repo.listCalls != listCalls || repo.summaryCalls != 0 {
+		t.Fatalf("timeline performed full list or summary: list=%d summary=%d", repo.listCalls, repo.summaryCalls)
+	}
+}
+
+func TestStatusReadsTargetsAndSummaryConcurrently(t *testing.T) {
+	repo := &parallelStatusRepository{
+		fakeRepository: &fakeRepository{},
+		listStarted:    make(chan struct{}),
+		summaryStarted: make(chan struct{}),
+	}
+	s := testServer(t, repo, &fakeOIDC{}, time.Now)
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/status", nil).WithContext(ctx), "viewer")
+	response := httptest.NewRecorder()
+	s.Handler().ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+type parallelStatusRepository struct {
+	*fakeRepository
+	listStarted    chan struct{}
+	summaryStarted chan struct{}
+}
+
+func (r *parallelStatusRepository) List(ctx context.Context) ([]repository.TargetInfo, error) {
+	close(r.listStarted)
+	select {
+	case <-r.summaryStarted:
+		return []repository.TargetInfo{}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *parallelStatusRepository) Summary(ctx context.Context) (RepositorySummary, error) {
+	close(r.summaryStarted)
+	select {
+	case <-r.listStarted:
+		return RepositorySummary{}, nil
+	case <-ctx.Done():
+		return RepositorySummary{}, ctx.Err()
 	}
 }
 
@@ -685,12 +774,12 @@ func (f *fakeOIDC) Exchange(_ context.Context, code, nonce, verifier string) (Id
 }
 
 type fakeRepository struct {
-	mu                                     sync.Mutex
-	targets                                []repository.TargetInfo
-	snapshots                              map[string][]repository.SnapshotInfo
-	summary                                RepositorySummary
-	listErr, snapshotErr, summaryErr       error
-	listCalls, snapshotCalls, summaryCalls int
+	mu                                                             sync.Mutex
+	targets                                                        []repository.TargetInfo
+	snapshots                                                      map[string][]repository.SnapshotInfo
+	summary                                                        RepositorySummary
+	listErr, snapshotErr, summaryErr                               error
+	listCalls, metadataCalls, snapshotCalls, summaryCalls, idCalls int
 }
 
 func (f *fakeRepository) List(context.Context) ([]repository.TargetInfo, error) {
@@ -701,6 +790,12 @@ func (f *fakeRepository) List(context.Context) ([]repository.TargetInfo, error) 
 		return nil, f.listErr
 	}
 	return append([]repository.TargetInfo(nil), f.targets...), nil
+}
+func (f *fakeRepository) ListMetadata(ctx context.Context) ([]repository.TargetInfo, error) {
+	f.mu.Lock()
+	f.metadataCalls++
+	f.mu.Unlock()
+	return f.List(ctx)
 }
 func (f *fakeRepository) Nodes(context.Context) ([]string, error) {
 	f.mu.Lock()
@@ -735,6 +830,9 @@ func (f *fakeRepository) Snapshots(_ context.Context, target string) ([]reposito
 	}
 	return append([]repository.SnapshotInfo(nil), f.snapshots[target]...), nil
 }
+func (f *fakeRepository) SnapshotMetadata(ctx context.Context, target string) ([]repository.SnapshotInfo, error) {
+	return f.Snapshots(ctx, target)
+}
 func (f *fakeRepository) SnapshotByID(_ context.Context, id string) (repository.SnapshotInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -746,6 +844,15 @@ func (f *fakeRepository) SnapshotByID(_ context.Context, id string) (repository.
 		}
 	}
 	return repository.SnapshotInfo{}, repository.ErrSnapshotNotFound
+}
+func (f *fakeRepository) RepositoryID(context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idCalls++
+	if f.summaryErr != nil {
+		return "", f.summaryErr
+	}
+	return f.summary.ID, nil
 }
 func (f *fakeRepository) Summary(context.Context) (RepositorySummary, error) {
 	f.mu.Lock()

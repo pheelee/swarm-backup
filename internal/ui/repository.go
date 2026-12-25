@@ -31,9 +31,12 @@ type RepositorySummary struct {
 
 type ReadRepository interface {
 	List(context.Context) ([]repository.TargetInfo, error)
+	ListMetadata(context.Context) ([]repository.TargetInfo, error)
 	Nodes(context.Context) ([]string, error)
 	Snapshots(context.Context, string) ([]repository.SnapshotInfo, error)
+	SnapshotMetadata(context.Context, string) ([]repository.SnapshotInfo, error)
 	SnapshotByID(context.Context, string) (repository.SnapshotInfo, error)
+	RepositoryID(context.Context) (string, error)
 	Summary(context.Context) (RepositorySummary, error)
 }
 
@@ -92,6 +95,9 @@ func resticEnvironment() []string {
 func (r *resticRepository) List(ctx context.Context) ([]repository.TargetInfo, error) {
 	return r.queries.List(ctx)
 }
+func (r *resticRepository) ListMetadata(ctx context.Context) ([]repository.TargetInfo, error) {
+	return r.queries.ListMetadata(ctx)
+}
 func (r *resticRepository) Nodes(ctx context.Context) ([]string, error) {
 	messages, err := r.client.RunJSON(ctx, "snapshots", "--tag", "sb", "--json")
 	if err != nil {
@@ -117,26 +123,36 @@ func (r *resticRepository) Nodes(ctx context.Context) ([]string, error) {
 func (r *resticRepository) Snapshots(ctx context.Context, target string) ([]repository.SnapshotInfo, error) {
 	return r.queries.Snapshots(ctx, target)
 }
+func (r *resticRepository) SnapshotMetadata(ctx context.Context, target string) ([]repository.SnapshotInfo, error) {
+	return r.queries.SnapshotMetadata(ctx, target)
+}
 func (r *resticRepository) SnapshotByID(ctx context.Context, id string) (repository.SnapshotInfo, error) {
 	return r.queries.SnapshotByID(ctx, id)
 }
-func (r *resticRepository) Summary(ctx context.Context) (RepositorySummary, error) {
+func (r *resticRepository) RepositoryID(ctx context.Context) (string, error) {
 	result, err := r.client.Run(ctx, "cat", "config")
 	if err != nil {
-		return RepositorySummary{}, fmt.Errorf("read repository config: %w", err)
+		return "", fmt.Errorf("read repository config: %w", err)
 	}
 	var repoConfig struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(result.Stdout, &repoConfig); err != nil {
-		return RepositorySummary{}, errors.New("invalid repository config response")
+		return "", errors.New("invalid repository config response")
+	}
+	return repoConfig.ID, nil
+}
+func (r *resticRepository) Summary(ctx context.Context) (RepositorySummary, error) {
+	repoID, err := r.RepositoryID(ctx)
+	if err != nil {
+		return RepositorySummary{}, err
 	}
 	snapshots, err := r.client.RunJSON(ctx, "snapshots", "--tag", "sb", "--json")
 	if err != nil {
 		return RepositorySummary{}, fmt.Errorf("list repository snapshots: %w", err)
 	}
 	if len(snapshots) == 0 {
-		return RepositorySummary{ID: repoConfig.ID}, nil
+		return RepositorySummary{ID: repoID}, nil
 	}
 	messages, err := r.client.RunJSON(ctx, "stats", "--tag", "sb", "--mode", "raw-data", "--json")
 	if err != nil {
@@ -157,5 +173,5 @@ func (r *resticRepository) Summary(ctx context.Context) (RepositorySummary, erro
 	if err != nil || size < 0 {
 		return RepositorySummary{}, errors.New("invalid repository size")
 	}
-	return RepositorySummary{ID: repoConfig.ID, SizeBytes: size}, nil
+	return RepositorySummary{ID: repoID, SizeBytes: size}, nil
 }
