@@ -105,7 +105,56 @@ test('dashboard shows metadata and short ID before repository size finishes', as
   assert.equal(app.children.get('#repository-size').textContent, '1.5 KB');
   assert.equal(app.timers.size, 0);
   const repositoryMarkup = vm.runInContext('repositoryView(null, {data:{}}, {data:{repository_id:"0123456789abcdef"}})', app.context);
-  assert.match(repositoryMarkup, /0123456789abcdef/);
+  assert.match(repositoryMarkup, /01234567…/);
+  assert.doesNotMatch(repositoryMarkup, /0123456789abcdef/);
+});
+
+test('snapshot IDs are shortened uniquely without changing selection', async () => {
+  const app = startApp({statusData: {targets: 0, target_details: [], repository_size_bytes: 0}});
+  await flush();
+  const first = '01234567aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const second = '01234567bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const markup = vm.runInContext(`selectedSnapshot = ${JSON.stringify(first)}; volumeSnapshots = ${JSON.stringify([{id:first,time:'2026-12-25T00:00:00Z'},{id:second,time:'2026-12-24T00:00:00Z'}])}; snapshotTimeline(volumeSnapshots)`, app.context);
+  assert.match(markup, /01234567a…/);
+  assert.match(markup, /01234567b…/);
+  assert.ok(markup.includes(`data-snapshot="${first}"`));
+  assert.ok(markup.includes(`data-snapshot="${second}"`));
+  assert.doesNotMatch(markup, new RegExp(`>${first}<`));
+  assert.equal(vm.runInContext("initialActionRequest('restore').snapshot", app.context), first);
+});
+
+test('short restore input keeps the full selected ID unless edited', async () => {
+  const app = startApp({statusData: {targets: 0, target_details: [], repository_size_bytes: 0}});
+  await flush();
+  const snapshot = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+  app.context.FormData = class {
+    has(name) { return name === 'snapshot'; }
+    get() { return 'abcdef01…'; }
+  };
+  vm.runInContext(`volumeSnapshots = [{id:${JSON.stringify(snapshot)}}]; pendingAction = {action:'restore', request:{snapshot:${JSON.stringify(snapshot)}}};`, app.context);
+  assert.equal(vm.runInContext('actionFormRequest().snapshot', app.context), snapshot);
+  app.context.FormData = class {
+    has(name) { return name === 'snapshot'; }
+    get() { return 'fedcba98'; }
+  };
+  assert.equal(vm.runInContext('actionFormRequest().snapshot', app.context), 'fedcba98');
+});
+
+test('action details shorten displayed hashes but retain copyable full details', async () => {
+  const app = startApp({statusData: {targets: 0, target_details: [], repository_size_bytes: 0}});
+  await flush();
+  const snapshot = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+  const runID = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const details = {snapshot, run_id:runID, output: `snapshot=${snapshot} --snapshot ${snapshot}`, size: 1234567890};
+  const markup = vm.runInContext(`actionDetailsMarkup(${JSON.stringify(details)})`, app.context);
+  assert.match(markup, /abcdef01…/);
+  assert.doesNotMatch(markup, new RegExp(snapshot));
+  assert.match(markup, /bbbbbbbb…/);
+  assert.doesNotMatch(markup, new RegExp(runID));
+  assert.match(markup, /1234567890/);
+  assert.match(markup, /Copy full details/);
+  assert.match(vm.runInContext('actionDetailsText', app.context), new RegExp(snapshot));
+  assert.match(vm.runInContext('actionDetailsText', app.context), new RegExp(runID));
 });
 
 test('a size error leaves metadata visible without polling', async () => {

@@ -16,6 +16,15 @@ const icons = {
 const svg = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[name] || ''}</svg>`;
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const display = value => value === undefined || value === null || value === '' ? '—' : escapeHTML(value);
+function shortenID(value, peers = []) {
+  if (typeof value !== 'string' || value.length <= 8) return value;
+  let length = 8;
+  while (length < value.length && peers.some(peer => typeof peer === 'string' && peer !== value && peer.slice(0, length).toLowerCase() === value.slice(0, length).toLowerCase())) length++;
+  return length < value.length ? `${value.slice(0, length)}…` : value;
+}
+function shortSnapshotID(value, snapshots = volumeSnapshots) {
+  return shortenID(value, (snapshots || []).map(item => item.id));
+}
 const formatTime = value => {
   if (!value) return '—';
   const date = new Date(value);
@@ -61,6 +70,7 @@ let repositorySizeController = null;
 let pendingAction = null;
 let actionPreflight = null;
 let actionController = null;
+let actionDetailsText = '';
 let latestQuiesceLease = '';
 let mockPreviewMode = false;
 const actionDialog = document.querySelector('#action-dialog');
@@ -114,7 +124,7 @@ function metric(icon, label, value, note) {
   return `<div class="metric"><div class="metric-label">${svg(icon)}${escapeHTML(label)}</div><div class="metric-value">${display(value)}</div><div class="metric-note">${escapeHTML(note)}</div></div>`;
 }
 function repositoryMetric(size, id) {
-  const shortID = typeof id === 'string' && id.length > 8 ? `${id.slice(0, 8)}…` : id;
+  const shortID = shortenID(id);
   const note = shortID ? `ID ${shortID}` : 'Used by swarm-backup';
   const state = size === undefined || size === null ? ' · Calculating…' : '';
   return `<div class="metric"><div class="metric-label">${svg('repository')}Repository size</div><div class="metric-value" id="repository-size">${formatBytes(size)}</div><div class="metric-note">${escapeHTML(note)}<span id="repository-size-state" aria-live="polite">${escapeHTML(state)}</span></div></div>`;
@@ -173,9 +183,9 @@ function snapshotTimeline(snapshots) {
   const entries = sorted.map(item => {
     const id = typeof item.id === 'string' ? item.id : '';
     const selected = id && id === selectedSnapshot;
-    return `<li class="timeline-item"><span class="timeline-marker" aria-hidden="true"></span><button type="button" class="timeline-card${selected ? ' selected' : ''}" data-snapshot="${escapeHTML(id)}" aria-pressed="${selected ? 'true' : 'false'}" ${id ? '' : 'disabled'}><span class="timeline-header"><span><span class="timeline-date-label">BACKUP TAKEN</span><span class="timeline-date">${formatTime(item.time)}</span><span class="timeline-name"><span class="resource-icon">${svg('snapshots')}</span><span>${display(item.id)}</span></span></span><span class="retention-labels">${retentionLabels(item)}</span></span><span class="timeline-details"><span><span class="detail-label">Node</span><span class="detail-value">${display(item.node)}</span></span><span><span class="detail-label">Kind</span><span class="detail-value">${display(item.kind)}</span></span></span></button></li>`;
+    return `<li class="timeline-item"><span class="timeline-marker" aria-hidden="true"></span><button type="button" class="timeline-card${selected ? ' selected' : ''}" data-snapshot="${escapeHTML(id)}" aria-pressed="${selected ? 'true' : 'false'}" ${id ? '' : 'disabled'}><span class="timeline-header"><span><span class="timeline-date-label">BACKUP TAKEN</span><span class="timeline-date">${formatTime(item.time)}</span><span class="timeline-name"><span class="resource-icon">${svg('snapshots')}</span><span>${display(shortSnapshotID(item.id, snapshots))}</span></span></span><span class="retention-labels">${retentionLabels(item)}</span></span><span class="timeline-details"><span><span class="detail-label">Node</span><span class="detail-value">${display(item.node)}</span></span><span><span class="detail-label">Kind</span><span class="detail-value">${display(item.kind)}</span></span></span></button></li>`;
   }).join('');
-  const selection = selectedSnapshot ? `<div class="selection-bar"><span>Selected restore point <strong>${escapeHTML(selectedSnapshot)}</strong></span><button type="button" disabled title="Restore is not available in v1">Restore <span>· Coming later</span></button></div>` : '';
+  const selection = selectedSnapshot ? `<div class="selection-bar"><span>Selected restore point <strong>${escapeHTML(shortSnapshotID(selectedSnapshot, snapshots))}</strong></span><button type="button" disabled title="Restore is not available in v1">Restore <span>· Coming later</span></button></div>` : '';
   return `<div class="timeline-intro"><span>${svg('info')}</span><p>Current snapshots for this volume, newest first. Retention labels show why a snapshot is kept when that information is available.</p></div><ol class="timeline">${entries}</ol>${selection}`;
 }
 function nodeTable(nodes) {
@@ -201,7 +211,7 @@ function renderVolumeTimeline() {
 function actionPanel(actions) {
   const controls = actions.filter(action => currentUserRole === 'Admin' || (currentUserRole === 'Operator' && action.role === 'Operator')).map(action => `<button type="button" data-action="${escapeHTML(action.name)}" ${(action.disabled || mockPreviewMode) ? `disabled title="${escapeHTML(mockPreviewMode ? 'Actions are disabled in this fictional preview' : action.title || 'This operation does not have a safe preflight') }"` : ''}>${escapeHTML(action.label)}</button>`).join('');
   const access = currentUserRole === 'Viewer' ? '<p class="empty-note">Your Viewer role is read-only.</p>' : '';
-  const selected = selectedSnapshot ? `Selected restore point: ${escapeHTML(selectedSnapshot)}` : 'Select a snapshot to prepare a restore preflight.';
+  const selected = selectedSnapshot ? `Selected restore point: ${escapeHTML(shortSnapshotID(selectedSnapshot))}` : 'Select a snapshot to prepare a restore preflight.';
   const preflight = `<div class="action-state"><span class="action-state-label">PREFLIGHT</span><strong>Not run</strong><p>${selected}</p><small>The server rechecks the action preflight immediately before execution.</small></div>`;
   const result = `<div class="action-state" id="latest-action-result"><span class="action-state-label">LATEST RESULT</span><strong>No UI operation run</strong><p>Action status and redacted result details will appear here.</p></div>`;
   return panel('Operations', 'Preflight and action results', `${access}<div class="action-buttons">${controls}</div><div class="action-feedback">${preflight}${result}</div>`);
@@ -213,7 +223,7 @@ function repositoryView(repository, check, status) {
   const healthCard = `<div class="health-state"><span class="health-dot unknown"></span><div><strong>Integrity-check history ${escapeHTML(health.status || 'unknown')}</strong><p>${escapeHTML(health.detail || 'No durable check history is available.')}</p></div></div>`;
   const size = repo.size_bytes ?? summary.repository_size_bytes;
   const sizeState = size === undefined || size === null ? 'Calculating…' : '';
-  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(repo.id || summary.repository_id)}</dd></div><div><dt>Repository size</dt><dd><span id="repository-size">${formatBytes(size)}</span> <small id="repository-size-state" aria-live="polite">${escapeHTML(sizeState)}</small></dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
+  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(shortenID(repo.id || summary.repository_id))}</dd></div><div><dt>Repository size</dt><dd><span id="repository-size">${formatBytes(size)}</span> <small id="repository-size-state" aria-live="polite">${escapeHTML(sizeState)}</small></dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
   return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
 }
 function setAvatarFallback() {
@@ -386,7 +396,7 @@ function showActionDialog(action) {
   if (['backup','restore','relabel','quiesce'].includes(action)) fields += `<label class="dialog-field">Node<input name="node" value="${escapeHTML(request.node || '')}" required autocomplete="off"></label>`;
   if (action === 'quiesce') fields += `<label class="dialog-field">Lease purpose<select name="purpose"><option value="backup">Backup consistency</option><option value="restore" selected>Restore consistency</option></select></label>`;
   if (action === 'release') fields += `<label class="dialog-field">Lease ID<input name="lease" value="${escapeHTML(request.settings.lease || '')}" required autocomplete="off" spellcheck="false"></label>`;
-  if (action === 'restore') fields += `<label class="dialog-field">Snapshot ID<input name="snapshot" value="${escapeHTML(request.snapshot || '')}" required autocomplete="off"></label><label class="dialog-check"><input name="overwrite" type="checkbox"><span>Overwrite the destination volume.</span></label><label class="dialog-check"><input name="safety-copy" type="checkbox"><span>Create a safety copy before overwriting.</span></label><label class="dialog-check"><input name="force" type="checkbox"><span>Force past service-reference checks.</span></label><label class="dialog-check"><input name="quiesce" type="checkbox"><span>Quiesce referencing Swarm services.</span></label>`;
+  if (action === 'restore') fields += `<label class="dialog-field">Snapshot ID<input name="snapshot" value="${escapeHTML(shortSnapshotID(request.snapshot || ''))}" required autocomplete="off"></label><label class="dialog-check"><input name="overwrite" type="checkbox"><span>Overwrite the destination volume.</span></label><label class="dialog-check"><input name="safety-copy" type="checkbox"><span>Create a safety copy before overwriting.</span></label><label class="dialog-check"><input name="force" type="checkbox"><span>Force past service-reference checks.</span></label><label class="dialog-check"><input name="quiesce" type="checkbox"><span>Quiesce referencing Swarm services.</span></label>`;
   if (action === 'relabel') fields += `<label class="dialog-field">Backup label key<input name="label-key" value="backup.retention" required></label><label class="dialog-field">New value<input name="label-value" value="7/4" required></label>`;
   const warning = ['forget','prune','release'].includes(action) ? `<div class="dialog-warning">Destructive action: review the scope and impact carefully before continuing.</div>` : '';
   actionDialog.querySelector('#action-dialog-title').textContent = ({backup:'Backup now',restore:'Restore snapshot',relabel:'Relabel volume',forget:'Forget target',prune:'Prune repository',quiesce:'Quiesce service',release:'Release lease'})[action] || 'Review action';
@@ -402,7 +412,10 @@ function actionFormRequest() {
   const action = pendingAction.action;
   const request = {...pendingAction.request};
   if (data.has('node')) request.node = String(data.get('node')).trim();
-  if (data.has('snapshot')) request.snapshot = String(data.get('snapshot')).trim();
+  if (data.has('snapshot')) {
+    const entered = String(data.get('snapshot')).trim();
+    if (entered !== shortSnapshotID(pendingAction.request.snapshot || '')) request.snapshot = entered;
+  }
   if (action === 'restore') request.settings = {overwrite:data.has('overwrite'), safety_copy:data.has('safety-copy'), force:data.has('force'), quiesce:data.has('quiesce')};
   if (action === 'relabel') request.settings = {set:{[String(data.get('label-key')).trim()]:String(data.get('label-value'))}, unset:[]};
   if (action === 'quiesce') request.settings = {purpose:String(data.get('purpose'))};
@@ -415,13 +428,31 @@ async function postAction(path, request, signal) {
   if (!response.ok && !body.data) throw new Error(body.error?.message || 'Action request failed.');
   return body;
 }
+function shortenHashesInText(value) {
+  return String(value)
+    .replace(/(\b(?:snapshot(?:_id)?|repository_id|safety_copy(?:_id)?|run_id|job_id)=)([a-f0-9]{9,64})\b/gi, (_, prefix, id) => prefix + shortSnapshotID(id))
+    .replace(/(--snapshot(?:=|\s+))([a-f0-9]{9,64})\b/gi, (_, prefix, id) => prefix + shortSnapshotID(id))
+    .replace(/("(?:id|snapshot|snapshot_id|repository_id|safety_copy(?:_id)?|run_id|job_id)"\s*:\s*")([a-f0-9]{9,64})(")/gi, (_, prefix, id, suffix) => prefix + shortSnapshotID(id) + suffix);
+}
+function formatActionDetails(data) {
+  const hashKeys = new Set(['id', 'snapshot', 'snapshot_id', 'repository_id', 'safety_copy', 'safety_copy_id', 'run_id', 'job_id']);
+  return JSON.stringify(data, (key, value) => {
+    if (typeof value !== 'string') return value;
+    if (hashKeys.has(key) && /^[a-f0-9]{9,64}$/i.test(value)) return shortSnapshotID(value);
+    return shortenHashesInText(value);
+  }, 2);
+}
+function actionDetailsMarkup(data) {
+  actionDetailsText = JSON.stringify(data, null, 2);
+  return `<pre class="dialog-impact">${escapeHTML(formatActionDetails(data))}</pre><button type="button" class="copy-details-button" data-copy-action-details>Copy full details</button>`;
+}
 function showActionError(message) {
   const error = actionDialogBody.querySelector('#action-dialog-error');
-  if (error) { error.textContent = message; error.hidden = false; }
+  if (error) { error.textContent = shortenHashesInText(message); error.hidden = false; }
 }
 function renderActionImpact(impact) {
   const warning = ['forget','prune','release'].includes(pendingAction.action) ? '<div class="dialog-warning">Destructive action: review this impact before confirming.</div>' : '';
-  actionDialogBody.innerHTML = `${warning}<pre class="dialog-impact">${escapeHTML(JSON.stringify(impact, null, 2))}</pre><label class="dialog-check"><input id="action-acknowledge" type="checkbox"><span>I reviewed this preflight and acknowledge the displayed impact.</span></label><p class="dialog-error" id="action-dialog-error" hidden></p>`;
+  actionDialogBody.innerHTML = `${warning}${actionDetailsMarkup(impact)}<label class="dialog-check"><input id="action-acknowledge" type="checkbox"><span>I reviewed this preflight and acknowledge the displayed impact.</span></label><p class="dialog-error" id="action-dialog-error" hidden></p>`;
   actionSubmit.textContent = 'Confirm and run action';
   actionSubmit.disabled = true;
   actionDialogBody.querySelector('#action-acknowledge').addEventListener('change', event => { actionSubmit.disabled = !event.target.checked; });
@@ -434,12 +465,22 @@ function showActionResult(data) {
     } catch (_) { /* Other sb actions return text output. */ }
   }
   const result = document.querySelector('#latest-action-result');
-  if (result) result.innerHTML = `<span class="action-state-label">LATEST RESULT</span><strong>${escapeHTML(data.status || 'unknown')}</strong><p>${escapeHTML(data.error?.message || data.result?.output || 'No result detail returned.')}</p>${data.error?.retryable ? '<small>This failure may be transient. Close and start a new action to retry after reviewing a fresh preflight.</small>' : ''}<small>Run ID: ${escapeHTML(data.run_id || '—')}</small>`;
+  if (result) result.innerHTML = `<span class="action-state-label">LATEST RESULT</span><strong>${escapeHTML(data.status || 'unknown')}</strong><p>${escapeHTML(shortenHashesInText(data.error?.message || data.result?.output || 'No result detail returned.'))}</p>${data.error?.retryable ? '<small>This failure may be transient. Close and start a new action to retry after reviewing a fresh preflight.</small>' : ''}<small>Run ID: ${escapeHTML(shortenID(data.run_id) || '—')}</small>`;
 }
 if (actionDialog && actionForm) {
   actionDialog.querySelector('#action-dialog-close')?.addEventListener('click', () => actionDialog.close());
   actionDialog.querySelector('#action-cancel')?.addEventListener('click', () => actionDialog.close());
-  actionDialog.addEventListener('close', () => { if (actionController) actionController.abort(); actionController = null; pendingAction = null; actionPreflight = null; });
+  actionDialog.addEventListener('close', () => { if (actionController) actionController.abort(); actionController = null; pendingAction = null; actionPreflight = null; actionDetailsText = ''; });
+  actionDialogBody.addEventListener('click', async event => {
+    const button = event.target.closest('[data-copy-action-details]');
+    if (!button) return;
+    try {
+      await navigator.clipboard.writeText(actionDetailsText);
+      button.textContent = 'Copied full details';
+    } catch (_) {
+      button.textContent = 'Copy unavailable';
+    }
+  });
   actionForm.addEventListener('submit', async event => {
     event.preventDefault();
     if (!pendingAction) return;
@@ -460,7 +501,7 @@ if (actionDialog && actionForm) {
         const result = await postAction(`/api/v1/actions/${encodeURIComponent(pendingAction.action)}`,  {...pendingAction.request, preflight_id:actionPreflight.preflight_id, acknowledged:true}, actionController.signal);
         actionController = null;
         showActionResult(result.data || {});
-        actionDialogBody.innerHTML = `<div class="dialog-impact">${escapeHTML(JSON.stringify(result.data || {}, null, 2))}</div>`;
+        actionDialogBody.innerHTML = actionDetailsMarkup(result.data || {});
         actionSubmit.type = 'button';
         actionSubmit.textContent = 'Close';
         actionSubmit.disabled = false;
