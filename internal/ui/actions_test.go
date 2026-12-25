@@ -71,6 +71,20 @@ func TestCLIExecutorCancellationSendsSIGTERM(t *testing.T) {
 	}
 }
 
+func TestCLIExecutorDoesNotInheritOIDCClientSecret(t *testing.T) {
+	t.Setenv("SB_OIDC_CLIENT_SECRET", "private-value")
+	binary := filepath.Join(t.TempDir(), "sb")
+	script := "#!/bin/sh\nif [ \"${SB_OIDC_CLIENT_SECRET+x}\" = x ]; then exit 7; fi\nprintf absent\n"
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	executor := &cliActionExecutor{binary: binary}
+	output, err := executor.run(context.Background(), "ignored")
+	if err != nil || output != "absent" {
+		t.Fatalf("output=%q err=%v", output, err)
+	}
+}
+
 func TestActionRoleMatrix(t *testing.T) {
 	for action, role := range supportedUIActions {
 		if roleAllowed(Viewer, role) {
@@ -87,12 +101,25 @@ func TestActionRoleMatrix(t *testing.T) {
 }
 
 func TestActionOutputRedactsCredentialsAndRepositoryURLs(t *testing.T) {
-	err := errors.New("failed password=plain s3://private-bucket/object https://user:pass@example.invalid/path")
+	t.Setenv("SB_OIDC_CLIENT_SECRET", "oidc-private-value")
+	err := errors.New("failed password=plain oidc-private-value s3://private-bucket/object https://user:pass@example.invalid/path")
 	got := redactActionError(err)
-	for _, forbidden := range []string{"plain", "s3://", "https://", "private-bucket", "user:pass"} {
+	for _, forbidden := range []string{"plain", "oidc-private-value", "s3://", "https://", "private-bucket", "user:pass"} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("redaction retained %q in %q", forbidden, got)
 		}
+	}
+}
+
+func TestActionOutputRedactsConfiguredOIDCSecretFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oidc-secret")
+	if err := os.WriteFile(path, []byte("custom-oidc-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SB_OIDC_CLIENT_SECRET_FILE", path)
+	got := redactActionError(errors.New("unexpected custom-oidc-secret in output"))
+	if strings.Contains(got, "custom-oidc-secret") {
+		t.Fatalf("redaction retained OIDC secret: %q", got)
 	}
 }
 

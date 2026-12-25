@@ -385,11 +385,26 @@ func redactActionError(err error) string {
 	}
 	text := secretPattern.ReplaceAllString(err.Error(), "$1=[REDACTED]")
 	text = urlPattern.ReplaceAllString(text, "[REDACTED_URL]")
-	for _, name := range []string{"sb_repo_password", "sb_s3_access_key", "sb_s3_secret_key", "sb_manager_token", "sb_shoutrrr_url"} {
-		if data, readErr := os.ReadFile(filepath.Join("/run/secrets", name)); readErr == nil {
-			secret := strings.TrimSpace(string(data))
-			if secret != "" {
-				text = strings.ReplaceAll(text, secret, "[REDACTED]")
+	if secret := os.Getenv("SB_OIDC_CLIENT_SECRET"); secret != "" {
+		text = strings.ReplaceAll(text, secret, "[REDACTED]")
+	}
+	paths := []string{}
+	for _, name := range []string{"sb_repo_password", "sb_s3_access_key", "sb_s3_secret_key", "sb_manager_token", "sb_shoutrrr_url", "sb_oidc_client_secret"} {
+		paths = append(paths, filepath.Join("/run/secrets", name))
+	}
+	if path := strings.TrimSpace(os.Getenv("SB_OIDC_CLIENT_SECRET_FILE")); path != "" {
+		paths = append(paths, path)
+	}
+	for _, path := range paths {
+		if data, readErr := os.ReadFile(path); readErr == nil {
+			secrets := []string{
+				strings.TrimSuffix(strings.TrimSuffix(string(data), "\n"), "\r"),
+				strings.TrimSpace(string(data)),
+			}
+			for _, secret := range secrets {
+				if secret != "" {
+					text = strings.ReplaceAll(text, secret, "[REDACTED]")
+				}
 			}
 		}
 	}
@@ -602,7 +617,7 @@ func (e *cliActionExecutor) run(ctx context.Context, args ...string) (string, er
 		return err
 	}
 	cmd.WaitDelay = 45 * time.Second
-	cmd.Env = os.Environ()
+	cmd.Env = actionEnvironment(os.Environ())
 	writer := &limitedBuffer{limit: maxActionOutput}
 	cmd.Stdout = writer
 	cmd.Stderr = writer
@@ -619,6 +634,17 @@ func (e *cliActionExecutor) run(ctx context.Context, args ...string) (string, er
 		return output, errors.New("sb action failed: " + output)
 	}
 	return output, nil
+}
+
+func actionEnvironment(env []string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if key != "SB_OIDC_CLIENT_SECRET" {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }
 
 type limitedBuffer struct {

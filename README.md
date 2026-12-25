@@ -179,6 +179,10 @@ The optional `swarm-backup-ui` service provides OIDC-authenticated views and wri
    docker secret create sb_oidc_client_secret /secure/path/oidc-client-secret
    ```
 
+   Alternatively, configure the UI service with `SB_OIDC_CLIENT_SECRET` in its environment instead of mounting the OIDC secret and setting `SB_OIDC_CLIENT_SECRET_FILE`. Do not set both variables: startup refuses ambiguous configuration. If neither is set, the UI reads `/run/secrets/sb_oidc_client_secret`. The sample stack uses the file-based secret.
+
+   **Environment warning:** Docker service inspectors can read environment values, and deployment tooling may record them. Prefer a Swarm secret file where practical. The UI does not pass the OIDC secret to `sb` subprocesses.
+
 2. Register an HTTPS redirect URI with the provider for the deployed external URL, normally `https://<ui-host>/auth/callback`.
 3. Set an exact named role claim and role values at the provider so the UI receives `Viewer`, `Operator`, or `Admin`. The claim key is configurable with `SB_OIDC_ROLE_CLAIM` and defaults to `roles`; matching is exact and case-sensitive. A missing role denies UI access.
 4. Deploy behind an existing external HTTPS reverse proxy. The UI itself expects no TLS termination and should be reachable by the proxy over the configured internal network.
@@ -195,7 +199,7 @@ The optional `swarm-backup-ui` service provides OIDC-authenticated views and wri
    docker stack deploy --compose-file backup-stack.yml swarm-backup
    ```
 
-The stack pins the UI to a manager, mounts the local Docker socket read-only, drops Linux capabilities, runs as non-root UID `65532`, serves static assets from the scratch image, and joins `sb-control` and `s3`. It requires the existing repository/S3, alert-delivery, manager-token, and OIDC-client secrets. It has no application database or persistent UI state.
+The stack pins the UI to a manager, mounts the local Docker socket read-only, drops Linux capabilities, runs as non-root UID `65532`, serves static assets from the scratch image, and joins `sb-control` and `s3`. It requires the existing repository/S3, alert-delivery, manager-token, and OIDC-client credentials. It has no application database or persistent UI state.
 
 **Security warning:** T45 mounts the manager’s Docker socket into the UI container so it can execute the fixed `sb` CLI paths. This grants effectively unrestricted Docker/Swarm control; `:ro`, non-root UID, and dropped Linux capabilities do not reduce that access. OIDC roles constrain normal requests only, not a compromised UI process. Treat UI compromise as Swarm compromise and deploy only for trusted administrators behind the configured HTTPS proxy. Review the role matrix and service limitations in the [UI specification](docs/spec/requirements.md#r22-web-ui).
 

@@ -192,17 +192,10 @@ func NewFromEnv() (*Server, error) {
 		MaxCacheEntries: defaultCacheItems,
 		CookieSecure:    true,
 	}
-	secretPath := strings.TrimSpace(os.Getenv("SB_OIDC_CLIENT_SECRET_FILE"))
-	if secretPath == "" {
-		secretPath = "/run/secrets/sb_oidc_client_secret"
-	}
-	secretBytes, err := os.ReadFile(secretPath)
+	secretValue, hasSecretValue := os.LookupEnv("SB_OIDC_CLIENT_SECRET")
+	clientSecret, err := resolveOIDCClientSecret(secretValue, hasSecretValue, os.Getenv("SB_OIDC_CLIENT_SECRET_FILE"), os.ReadFile)
 	if err != nil {
-		return nil, errors.New("read OIDC client secret from configured secret file")
-	}
-	clientSecret := strings.TrimSuffix(strings.TrimSuffix(string(secretBytes), "\n"), "\r")
-	if clientSecret == "" {
-		return nil, errors.New("OIDC client secret is empty")
+		return nil, err
 	}
 	if uiConfig.OIDCIssuer == "" || uiConfig.OIDCClientID == "" || uiConfig.OIDCRedirectURL == "" {
 		return nil, errors.New("OIDC issuer, client ID, and redirect URL are required")
@@ -237,6 +230,31 @@ func NewFromEnv() (*Server, error) {
 	}
 	server.actions = newCLIActionExecutor(envOr("SB_UI_SB_BINARY", "/usr/local/bin/sb"), reader)
 	return server, nil
+}
+
+func resolveOIDCClientSecret(value string, hasValue bool, path string, readFile func(string) ([]byte, error)) (string, error) {
+	path = strings.TrimSpace(path)
+	if hasValue {
+		if path != "" {
+			return "", errors.New("set only one of SB_OIDC_CLIENT_SECRET and SB_OIDC_CLIENT_SECRET_FILE")
+		}
+		if value == "" {
+			return "", errors.New("OIDC client secret is empty")
+		}
+		return value, nil
+	}
+	if path == "" {
+		path = "/run/secrets/sb_oidc_client_secret"
+	}
+	secretBytes, err := readFile(path)
+	if err != nil {
+		return "", errors.New("read OIDC client secret from configured secret file")
+	}
+	secret := strings.TrimSuffix(strings.TrimSuffix(string(secretBytes), "\n"), "\r")
+	if secret == "" {
+		return "", errors.New("OIDC client secret is empty")
+	}
+	return secret, nil
 }
 
 func validateOIDCURL(value string, allowLoopbackHTTP bool) error {
