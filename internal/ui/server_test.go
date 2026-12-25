@@ -251,6 +251,22 @@ func TestRetentionRouteReturnsReasonsAndRejectsInconsistentInventories(t *testin
 	})
 }
 
+func TestSwarmNodeChoiceRouteUsesLiveInventory(t *testing.T) {
+	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
+	s.actions = &fakeActionExecutor{swarmNodes: []string{"manager-1", "worker-1"}}
+	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
+
+	response := serve(s, http.MethodGet, "/api/v1/swarm/nodes", "viewer")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	data := decodeEnvelope(t, response).Data.(map[string]any)
+	nodes := data["nodes"].([]any)
+	if len(nodes) != 2 || nodes[0] != "manager-1" || nodes[1] != "worker-1" {
+		t.Fatalf("Swarm nodes=%#v", nodes)
+	}
+}
+
 func TestMetadataRoutesSkipSizeQueries(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	target := repository.TargetInfo{Target: "volume:db", LastBackup: &now, Node: "worker-1", Size: 1234, SnapshotCount: 2, Retention: config.Retention{Daily: 7, Weekly: 4}}
@@ -799,6 +815,8 @@ func timePtr(value time.Time) *time.Time { return &value }
 type fakeActionExecutor struct {
 	executeCalls int
 	revision     int
+	swarmNodes   []string
+	swarmErr     error
 }
 
 func (f *fakeActionExecutor) Preflight(_ context.Context, _ string, request ActionRequest) (map[string]any, error) {
@@ -807,6 +825,9 @@ func (f *fakeActionExecutor) Preflight(_ context.Context, _ string, request Acti
 func (f *fakeActionExecutor) Execute(_ context.Context, _ string, _ ActionRequest) (string, any, error) {
 	f.executeCalls++
 	return "done", nil, nil
+}
+func (f *fakeActionExecutor) SwarmNodes(context.Context) ([]string, error) {
+	return f.swarmNodes, f.swarmErr
 }
 
 type fakeOIDC struct {

@@ -66,6 +66,10 @@ type ActionExecutor interface {
 	Execute(context.Context, string, ActionRequest) (string, any, error)
 }
 
+type swarmNodeProvider interface {
+	SwarmNodes(context.Context) ([]string, error)
+}
+
 type pendingPreflight struct {
 	SessionID string
 	Action    string
@@ -424,6 +428,26 @@ func newCLIActionExecutor(binary string, repo ReadRepository) ActionExecutor {
 		binary = "/usr/local/bin/sb"
 	}
 	return &cliActionExecutor{binary: binary, repo: repo}
+}
+
+func (e *cliActionExecutor) SwarmNodes(ctx context.Context) ([]string, error) {
+	output, err := e.run(ctx, "swarm", "nodes", "--json")
+	if err != nil {
+		return nil, fmt.Errorf("read Swarm node inventory: %w", err)
+	}
+	var nodes []string
+	if err := json.Unmarshal([]byte(output), &nodes); err != nil || nodes == nil {
+		return nil, errors.New("invalid Swarm node inventory")
+	}
+	seen := make(map[string]bool, len(nodes))
+	for _, node := range nodes {
+		if strings.TrimSpace(node) == "" || seen[node] {
+			return nil, errors.New("invalid Swarm node inventory")
+		}
+		seen[node] = true
+	}
+	sort.Strings(nodes)
+	return nodes, nil
 }
 
 func (e *cliActionExecutor) Preflight(ctx context.Context, action string, request ActionRequest) (map[string]any, error) {

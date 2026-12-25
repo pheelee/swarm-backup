@@ -327,6 +327,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/targets/", s.requireViewer(s.targetRoute))
 	mux.HandleFunc("/api/v1/snapshots/", s.requireViewer(s.snapshotRoute))
 	mux.HandleFunc("/api/v1/nodes", s.requireViewer(s.nodes))
+	mux.HandleFunc("/api/v1/swarm/nodes", s.requireViewer(s.swarmNodes))
 	mux.HandleFunc("/api/v1/nodes/", s.requireViewer(s.nodeRoute))
 	mux.HandleFunc("/api/v1/repository", s.requireViewer(s.repositorySummary))
 	mux.HandleFunc("/api/v1/repository/check", s.requireViewer(s.repositoryCheck))
@@ -1059,6 +1060,29 @@ func (s *Server) snapshotRoute(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) nodes(w http.ResponseWriter, r *http.Request) {
 	value, refresh, err := s.cached(r.Context(), r, "nodes", func(ctx context.Context) (any, error) { return s.nodeData(ctx) })
+	if err != nil {
+		s.repositoryError(w, err, refresh)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, value, nil, refresh)
+}
+
+func (s *Server) swarmNodes(w http.ResponseWriter, r *http.Request) {
+	provider, ok := s.actions.(swarmNodeProvider)
+	if !ok {
+		s.repositoryError(w, errors.New("Swarm node inventory is unavailable"), Refresh{})
+		return
+	}
+	value, refresh, err := s.cached(r.Context(), r, "swarm:nodes", func(ctx context.Context) (any, error) {
+		nodes, err := provider.SwarmNodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if nodes == nil {
+			nodes = []string{}
+		}
+		return map[string]any{"nodes": nodes}, nil
+	})
 	if err != nil {
 		s.repositoryError(w, err, refresh)
 		return

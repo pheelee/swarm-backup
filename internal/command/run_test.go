@@ -19,7 +19,8 @@ func TestUsageHelp(t *testing.T) {
 		want []string
 	}{
 		{name: "no arguments", want: []string{"Usage:", "backup now", "restore", "--direct"}},
-		{name: "root help", args: []string{"--help"}, want: []string{"snapshots", "forget-target", "quiesce", "jobs gc"}},
+		{name: "root help", args: []string{"--help"}, want: []string{"snapshots", "forget-target", "quiesce", "swarm nodes", "jobs gc"}},
+		{name: "swarm nodes help", args: []string{"swarm", "nodes", "--help"}, want: []string{"Usage: sb swarm nodes --json", "ready, active"}},
 		{name: "prune help", args: []string{"help", "prune"}, want: []string{"Usage: sb prune [now|--dry-run]", "without mutation"}},
 		{name: "quiesce help", args: []string{"help", "quiesce"}, want: []string{"quiesce release", "--dry-run", "automatically"}},
 		{name: "backup help", args: []string{"backup", "now", "--help"}, want: []string{"--node", "--target", "--include-inactive"}},

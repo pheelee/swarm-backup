@@ -24,6 +24,7 @@ Commands:
   relabel        Change backup labels on an existing volume
   forget-target  Forget all snapshots for a retired target
   quiesce        Preview or manage a temporary service quiesce lease
+  swarm nodes    List ready, active Swarm nodes as JSON
   jobs gc        Remove eligible finished backup jobs
   agent          Run the scheduled backup agent
   prune          Run or preview scheduled retention
@@ -115,6 +116,11 @@ Run the scheduled retention, prune, and repository-check service.
 
   now        Run pruning and repository checks immediately
   --dry-run  Preview snapshots retention would forget without mutation
+`,
+	"swarm": `Usage: sb swarm nodes --json
+
+List ready, active Swarm nodes with unique hostnames. Requires access to a Swarm
+manager Docker API.
 `,
 	"quiesce": `Usage:
   sb quiesce <target> --node <hostname> --purpose backup|restore [--dry-run]

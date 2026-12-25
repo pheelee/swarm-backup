@@ -76,6 +76,15 @@ func Run(component string, args []string) int {
 		defer stop()
 		return runQuiesceCommand(ctx, args)
 	}
+	if component == "sb" && len(args) > 0 && args[0] == "swarm" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := runSwarmNodes(ctx, args[1:]); err != nil {
+			_ = writeCommandError("sb swarm", err)
+			return commandExitCode(err)
+		}
+		return 0
+	}
 	if component == "sb" && len(args) == 1 && args[0] == "agent" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

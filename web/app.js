@@ -469,17 +469,73 @@ function initialActionRequest(action) {
   if (action === 'forget' || action === 'prune') return action === 'prune' ? {} : {target:selectedVolume};
   return request;
 }
+function fillChoiceSelect(select, choices, selectedValue, placeholder) {
+  if (!select) return;
+  select.replaceChildren(new Option(placeholder, ''));
+  for (const choice of choices) select.add(new Option(choice.label, choice.value));
+  select.value = choices.some(choice => choice.value === selectedValue) ? selectedValue : '';
+}
+async function loadActionSnapshots(actionState, target, preferredSnapshot = '') {
+  const select = actionDialogBody.querySelector('#action-snapshot');
+  if (!select) return;
+  fillChoiceSelect(select, [], '', target ? 'Loading snapshots…' : 'Select a target first');
+  if (!target) return;
+  try {
+    const body = await load(`/api/v1/targets/${encodeURIComponent(target)}/snapshots?metadata=1`);
+    if (pendingAction !== actionState || !actionDialog.open || actionState.action !== 'restore' || actionState.request.target !== target) return;
+    const snapshots = items(body.data, 'snapshots') || [];
+    const choices = snapshots.filter(item => typeof item.id === 'string').map(item => ({
+      value: item.id,
+      label: `${shortSnapshotID(item.id, snapshots)} · ${item.kind || 'snapshot'} · ${formatTime(item.time)}`,
+    }));
+    fillChoiceSelect(select, choices, preferredSnapshot, choices.length ? 'Select a snapshot' : 'No snapshots available');
+  } catch (_) {
+    if (pendingAction === actionState && actionDialog.open) fillChoiceSelect(select, [], '', 'Snapshots unavailable');
+  }
+}
+async function loadActionChoices(actionState) {
+  const targetSelect = actionDialogBody.querySelector('#action-target');
+  const nodeSelect = actionDialogBody.querySelector('#action-node');
+  if (!targetSelect && !nodeSelect) return;
+  const requests = [];
+  if (targetSelect) requests.push(load('/api/v1/targets?metadata=1').then(value => ['targets', value]));
+  if (nodeSelect) requests.push(load('/api/v1/swarm/nodes', true).then(value => ['nodes', value]));
+  const results = await Promise.allSettled(requests);
+  if (pendingAction !== actionState || !actionDialog.open) return;
+  let targetInfo = [];
+  let nodes = [];
+  for (const result of results) {
+    if (result.status !== 'fulfilled') continue;
+    const [kind, body] = result.value;
+    if (kind === 'targets') targetInfo = items(body.data, 'targets') || [];
+    if (kind === 'nodes') nodes = Array.isArray(body.data?.nodes) ? body.data.nodes.filter(node => typeof node === 'string' && node) : [];
+  }
+  actionState.targetChoices = targetInfo;
+  actionState.nodeChoices = nodes;
+  if (targetSelect) {
+    const choices = targetInfo.filter(item => typeof item.target === 'string').map(item => ({value:item.target, label:item.target}));
+    fillChoiceSelect(targetSelect, choices, actionState.request.target, choices.length ? 'Select a volume' : 'Volumes unavailable');
+    actionState.request.target = targetSelect.value;
+  }
+  if (nodeSelect) {
+    const selectedTarget = targetInfo.find(item => item.target === actionState.request.target);
+    const preferredNode = nodes.includes(actionState.request.node) ? actionState.request.node : nodes.includes(selectedTarget?.node) ? selectedTarget.node : nodes[0] || '';
+    actionState.request.node = preferredNode;
+    fillChoiceSelect(nodeSelect, nodes.map(node => ({value:node, label:node})), preferredNode, nodes.length ? 'Select an available node' : 'Swarm nodes unavailable');
+  }
+  if (actionState.action === 'restore') void loadActionSnapshots(actionState, actionState.request.target, actionState.request.snapshot);
+}
 function showActionDialog(action) {
   if (!actionDialog || !actionForm) return;
   pendingAction = {action, request:initialActionRequest(action)};
   actionPreflight = null;
   const request = pendingAction.request;
   let fields = '';
-  if (['backup','restore','relabel','forget','quiesce'].includes(action)) fields += `<label class="dialog-field">Target<input name="target" value="${escapeHTML(request.target || '')}" readonly></label>`;
-  if (['backup','restore','relabel','quiesce'].includes(action)) fields += `<label class="dialog-field">Node<input name="node" value="${escapeHTML(request.node || '')}" required autocomplete="off"></label>`;
+  if (['backup','restore','relabel','forget','quiesce'].includes(action)) fields += '<label class="dialog-field">Target<select name="target" id="action-target" required><option value="">Loading volumes…</option></select></label>';
+  if (['backup','restore','relabel','quiesce'].includes(action)) fields += '<label class="dialog-field">Node<select name="node" id="action-node" required><option value="">Loading Swarm nodes…</option></select></label>';
   if (action === 'quiesce') fields += `<label class="dialog-field">Lease purpose<select name="purpose"><option value="backup">Backup consistency</option><option value="restore" selected>Restore consistency</option></select></label>`;
   if (action === 'release') fields += `<label class="dialog-field">Lease ID<input name="lease" value="${escapeHTML(request.settings.lease || '')}" required autocomplete="off" spellcheck="false"></label>`;
-  if (action === 'restore') fields += `<label class="dialog-field">Snapshot ID<input name="snapshot" value="${escapeHTML(shortSnapshotID(request.snapshot || ''))}" required autocomplete="off"></label><label class="dialog-check"><input name="overwrite" type="checkbox"><span>Overwrite the destination volume.</span></label><label class="dialog-check"><input name="safety-copy" type="checkbox"><span>Create a safety copy before overwriting.</span></label><label class="dialog-check"><input name="force" type="checkbox"><span>Force past service-reference checks.</span></label><label class="dialog-check"><input name="quiesce" type="checkbox"><span>Quiesce referencing Swarm services.</span></label>`;
+  if (action === 'restore') fields += '<label class="dialog-field">Snapshot<select name="snapshot" id="action-snapshot" required><option value="">Loading snapshots…</option></select></label><label class="dialog-check"><input name="overwrite" type="checkbox"><span>Overwrite the destination volume.</span></label><label class="dialog-check"><input name="safety-copy" type="checkbox"><span>Create a safety copy before overwriting.</span></label><label class="dialog-check"><input name="force" type="checkbox"><span>Force past service-reference checks.</span></label><label class="dialog-check"><input name="quiesce" type="checkbox"><span>Quiesce referencing Swarm services.</span></label>';
   if (action === 'relabel') fields += `<label class="dialog-field">Backup label key<input name="label-key" value="backup.retention" required></label><label class="dialog-field">New value<input name="label-value" value="7/4" required></label>`;
   const warning = ['forget','prune','release'].includes(action) ? `<div class="dialog-warning">Destructive action: review the scope and impact carefully before continuing.</div>` : '';
   actionDialog.querySelector('#action-dialog-title').textContent = ({backup:'Backup now',restore:'Restore snapshot',relabel:'Relabel volume',forget:'Forget target',prune:'Prune repository',quiesce:'Quiesce service',release:'Release lease'})[action] || 'Review action';
@@ -488,17 +544,32 @@ function showActionDialog(action) {
   actionSubmit.onclick = null;
   actionSubmit.textContent = 'Run preflight';
   actionSubmit.disabled = false;
+  const actionState = pendingAction;
+  const targetSelect = actionDialogBody.querySelector('#action-target');
+  targetSelect?.addEventListener('change', () => {
+    if (pendingAction !== actionState) return;
+    actionState.request.target = targetSelect.value;
+    const target = actionState.targetChoices?.find(item => item.target === targetSelect.value);
+    const nodeSelect = actionDialogBody.querySelector('#action-node');
+    if (target?.node && actionState.nodeChoices?.includes(target.node) && nodeSelect) {
+      nodeSelect.value = target.node;
+      actionState.request.node = target.node;
+    }
+    if (actionState.action === 'restore') {
+      actionState.request.snapshot = '';
+      void loadActionSnapshots(actionState, targetSelect.value);
+    }
+  });
   actionDialog.showModal();
+  void loadActionChoices(actionState);
 }
 function actionFormRequest() {
   const data = new FormData(actionForm);
   const action = pendingAction.action;
   const request = {...pendingAction.request};
+  if (data.has('target')) request.target = String(data.get('target')).trim();
   if (data.has('node')) request.node = String(data.get('node')).trim();
-  if (data.has('snapshot')) {
-    const entered = String(data.get('snapshot')).trim();
-    if (entered !== shortSnapshotID(pendingAction.request.snapshot || '')) request.snapshot = entered;
-  }
+  if (data.has('snapshot')) request.snapshot = String(data.get('snapshot')).trim();
   if (action === 'restore') request.settings = {overwrite:data.has('overwrite'), safety_copy:data.has('safety-copy'), force:data.has('force'), quiesce:data.has('quiesce')};
   if (action === 'relabel') request.settings = {set:{[String(data.get('label-key')).trim()]:String(data.get('label-value'))}, unset:[]};
   if (action === 'quiesce') request.settings = {purpose:String(data.get('purpose'))};
