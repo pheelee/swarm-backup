@@ -74,22 +74,21 @@ func TestUnauthenticatedAPIIsDeniedAndHasStableEnvelope(t *testing.T) {
 	}
 }
 
-func TestLogoutInvalidatesSessionAndShowsSignedOutPage(t *testing.T) {
+func TestLogoutInvalidatesSessionAndRedirectsToLogin(t *testing.T) {
 	s := testServer(t, &fakeRepository{}, &fakeOIDC{}, time.Now)
 	addSession(s, "viewer", Viewer, time.Now().Add(time.Hour))
 	req := withSession(httptest.NewRequest(http.MethodPost, "/auth/logout", nil), "viewer")
 	response := httptest.NewRecorder()
 	s.Handler().ServeHTTP(response, req)
-	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/auth/signed-out" {
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/auth/login" {
 		t.Fatalf("logout response=%d %q", response.Code, response.Header().Get("Location"))
 	}
 	if _, ok := s.sessions["viewer"]; ok {
 		t.Fatal("logout retained session")
 	}
-	page := httptest.NewRecorder()
-	s.Handler().ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/auth/signed-out", nil))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Signed out") {
-		t.Fatalf("signed-out page: %d %s", page.Code, page.Body.String())
+	cookies := response.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName || cookies[0].MaxAge >= 0 {
+		t.Fatalf("logout did not clear session cookie: %#v", cookies)
 	}
 }
 
@@ -192,6 +191,64 @@ func TestReadAPIsFormatRepositoryData(t *testing.T) {
 			test.check(t, body)
 		})
 	}
+}
+
+func TestRetentionRouteReturnsReasonsAndRejectsInconsistentInventories(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	snapshots := []repository.SnapshotInfo{
+		{ID: "backup-1", Time: now, Kind: snapshot.KindBackup},
+		{ID: "safety-1", Time: now.Add(time.Minute), Kind: snapshot.KindSafety},
+	}
+
+	t.Run("returns overlapping retention reasons", func(t *testing.T) {
+		repo := &fakeRepository{
+			snapshots: map[string][]repository.SnapshotInfo{"volume:db": snapshots},
+			retentionReasons: map[string][]string{
+				"backup-1": {"daily", "weekly"},
+				"safety-1": {},
+			},
+		}
+		s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+		addSession(s, "viewer", Viewer, now.Add(time.Hour))
+
+		response := serve(s, http.MethodGet, "/api/v1/targets/volume%3Adb/retention", "viewer")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		data := decodeEnvelope(t, response).Data.(map[string]any)
+		reasons := data["reasons"].(map[string]any)
+		backupReasons := reasons["backup-1"].([]any)
+		if len(backupReasons) != 2 || backupReasons[0] != "daily" || backupReasons[1] != "weekly" {
+			t.Fatalf("backup reasons=%#v", backupReasons)
+		}
+		ids := data["snapshot_ids"].(map[string]any)
+		if len(ids) != 2 || ids["backup-1"] != true || ids["safety-1"] != true {
+			t.Fatalf("snapshot ids=%#v", ids)
+		}
+		if data["evaluated_at"] != now.Format(time.RFC3339) {
+			t.Fatalf("evaluated_at=%v", data["evaluated_at"])
+		}
+	})
+
+	t.Run("rejects incomplete snapshot inventory", func(t *testing.T) {
+		repo := &fakeRepository{
+			snapshots: map[string][]repository.SnapshotInfo{"volume:db": snapshots},
+			retentionReasons: map[string][]string{
+				"backup-1": {"daily"},
+			},
+		}
+		s := testServer(t, repo, &fakeOIDC{}, func() time.Time { return now })
+		addSession(s, "viewer", Viewer, now.Add(time.Hour))
+
+		response := serve(s, http.MethodGet, "/api/v1/targets/volume%3Adb/retention", "viewer")
+		if response.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		body := decodeEnvelope(t, response)
+		if body.Error == nil || body.Data != nil {
+			t.Fatalf("inconsistent retention response=%+v", body)
+		}
+	})
 }
 
 func TestMetadataRoutesSkipSizeQueries(t *testing.T) {
@@ -778,7 +835,8 @@ type fakeRepository struct {
 	targets                                                        []repository.TargetInfo
 	snapshots                                                      map[string][]repository.SnapshotInfo
 	summary                                                        RepositorySummary
-	listErr, snapshotErr, summaryErr                               error
+	listErr, snapshotErr, summaryErr, retentionErr                 error
+	retentionReasons                                               map[string][]string
 	listCalls, metadataCalls, snapshotCalls, summaryCalls, idCalls int
 }
 
@@ -832,6 +890,25 @@ func (f *fakeRepository) Snapshots(_ context.Context, target string) ([]reposito
 }
 func (f *fakeRepository) SnapshotMetadata(ctx context.Context, target string) ([]repository.SnapshotInfo, error) {
 	return f.Snapshots(ctx, target)
+}
+func (f *fakeRepository) Retention(_ context.Context, target string) (map[string][]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.retentionErr != nil {
+		return nil, f.retentionErr
+	}
+	if f.retentionReasons != nil {
+		result := make(map[string][]string, len(f.retentionReasons))
+		for id, reasons := range f.retentionReasons {
+			result[id] = append([]string(nil), reasons...)
+		}
+		return result, nil
+	}
+	result := make(map[string][]string)
+	for _, item := range f.snapshots[target] {
+		result[item.ID] = nil
+	}
+	return result, nil
 }
 func (f *fakeRepository) SnapshotByID(_ context.Context, id string) (repository.SnapshotInfo, error) {
 	f.mu.Lock()

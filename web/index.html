@@ -28,16 +28,16 @@
         <header class="topbar">
           <div class="breadcrumb"><strong id="breadcrumb-current">Overview</strong></div>
           <div class="top-actions">
-            <label class="theme-control"><span class="theme-icon" data-icon="theme"></span><span class="sr-only">Appearance</span><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
-            <button type="button" class="refresh-button" id="refresh"><span data-icon="refresh"></span><span>Refresh</span></button>
+            <button type="button" class="refresh-button" id="refresh" aria-label="Refresh data" aria-busy="false"><span data-icon="refresh"></span><span>Refresh</span></button>
             <div class="user-menu" id="user-menu">
-              <button type="button" class="user-avatar-button" id="user-menu-trigger" aria-label="User menu" aria-haspopup="menu" aria-expanded="false">
+              <button type="button" class="user-avatar-button" id="user-menu-trigger" aria-label="User menu" aria-haspopup="true" aria-controls="user-menu-panel" aria-expanded="false">
                 <span class="avatar-fallback" id="avatar-fallback">?</span>
                 <img id="avatar-image" alt="" referrerpolicy="no-referrer" hidden>
               </button>
-              <div class="user-menu-panel" id="user-menu-panel" role="menu" aria-labelledby="user-menu-trigger" hidden>
+              <div class="user-menu-panel" id="user-menu-panel" aria-labelledby="user-menu-trigger" hidden>
                 <div class="user-menu-profile"><strong id="profile-name">Signed in user</strong><span id="profile-role">—</span></div>
-                <form action="/auth/logout" method="post"><button type="submit" class="logout-button" role="menuitem">Log out</button></form>
+                <label class="user-menu-theme"><span><span class="theme-icon" data-icon="theme"></span>Appearance</span><select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
+                <form action="/auth/logout" method="post"><button type="submit" class="logout-button"><span data-icon="logout"></span><span>Log out</span></button></form>
               </div>
             </div>
           </div>

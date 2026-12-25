@@ -35,14 +35,16 @@ type ReadRepository interface {
 	Nodes(context.Context) ([]string, error)
 	Snapshots(context.Context, string) ([]repository.SnapshotInfo, error)
 	SnapshotMetadata(context.Context, string) ([]repository.SnapshotInfo, error)
+	Retention(context.Context, string) (map[string][]string, error)
 	SnapshotByID(context.Context, string) (repository.SnapshotInfo, error)
 	RepositoryID(context.Context) (string, error)
 	Summary(context.Context) (RepositorySummary, error)
 }
 
 type resticRepository struct {
-	client  *restic.Client
-	queries *repository.Queries
+	client     *restic.Client
+	queries    *repository.Queries
+	safetyKeep time.Duration
 }
 
 func newReadRepository(cfg config.Config) (ReadRepository, error) {
@@ -79,7 +81,7 @@ func newReadRepository(cfg config.Config) (ReadRepository, error) {
 	if err != nil {
 		return nil, errors.New("configure read-only repository access: " + store.Redact(err.Error()))
 	}
-	return &resticRepository{client: client, queries: &repository.Queries{Restic: client, StaleAfter: cfg.StaleAfter}}, nil
+	return &resticRepository{client: client, queries: &repository.Queries{Restic: client, StaleAfter: cfg.StaleAfter}, safetyKeep: cfg.SafetyKeep}, nil
 }
 
 func resticEnvironment() []string {
@@ -125,6 +127,9 @@ func (r *resticRepository) Snapshots(ctx context.Context, target string) ([]repo
 }
 func (r *resticRepository) SnapshotMetadata(ctx context.Context, target string) ([]repository.SnapshotInfo, error) {
 	return r.queries.SnapshotMetadata(ctx, target)
+}
+func (r *resticRepository) Retention(ctx context.Context, target string) (map[string][]string, error) {
+	return prune.EvaluateTargetRetention(ctx, r.client, target, r.safetyKeep)
 }
 func (r *resticRepository) SnapshotByID(ctx context.Context, id string) (repository.SnapshotInfo, error) {
 	return r.queries.SnapshotByID(ctx, id)

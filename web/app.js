@@ -9,6 +9,7 @@ const icons = {
   check: '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
   refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9A7 7 0 0 1 17 6l3 6M4 12l3 6a7 7 0 0 0 11.5-3"/>',
   theme: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/>',
+  logout: '<path d="M10 17l5-5-5-5m5 5H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>',
   alert: '<path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v4m0 3h.01"/>',
 };
@@ -126,8 +127,8 @@ function metric(icon, label, value, note) {
 function repositoryMetric(size, id) {
   const shortID = shortenID(id);
   const note = shortID ? `ID ${shortID}` : 'Used by swarm-backup';
-  const state = size === undefined || size === null ? ' · Calculating…' : '';
-  return `<div class="metric"><div class="metric-label">${svg('repository')}Repository size</div><div class="metric-value" id="repository-size">${formatBytes(size)}</div><div class="metric-note">${escapeHTML(note)}<span id="repository-size-state" aria-live="polite">${escapeHTML(state)}</span></div></div>`;
+  const value = size === undefined || size === null ? skeleton('112px', 'skeleton-value') : formatBytes(size);
+  return `<div class="metric"><div class="metric-label">${svg('repository')}Repository size</div><div class="metric-value" id="repository-size">${value}</div><div class="metric-note">${escapeHTML(note)}<span id="repository-size-state" aria-live="polite"></span></div></div>`;
 }
 function badge(status) {
   const label = String(status || 'Unknown');
@@ -137,6 +138,26 @@ function badge(status) {
 }
 function panel(title, subtitle, body, action = '') {
   return `<div class="section-heading"><div><h2>${escapeHTML(title)}</h2>${subtitle ? `<p>${escapeHTML(subtitle)}</p>` : ''}</div>${action}</div><div class="panel">${body}</div>`;
+}
+function skeleton(width, className = '') {
+  return `<span class="skeleton ${className}" style="--skeleton-width:${width}" aria-hidden="true"></span>`;
+}
+function skeletonTable(headers, rows = 4) {
+  const body = Array.from({length: rows}, () => `<tr>${headers.map((_, index) => `<td>${index === 0 ? `<span class="skeleton-cell-icon">${skeleton('28px', 'skeleton-square')}</span>` : ''}${skeleton(index === 0 ? '72%' : '64%', 'skeleton-line')}</td>`).join('')}</tr>`).join('');
+  return `<div class="table-wrap"><table aria-hidden="true"><thead><tr>${headers.map(header => `<th scope="col">${escapeHTML(header)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+function pageSkeleton(name) {
+  if (name === 'volume') {
+    const cards = Array.from({length: 3}, () => `<li class="timeline-item"><div class="timeline-card skeleton-timeline-card"><div>${skeleton('35%', 'skeleton-line')} ${skeleton('52%', 'skeleton-line')}</div><div class="timeline-details">${skeleton('100px', 'skeleton-line')} ${skeleton('80px', 'skeleton-line')}</div></div></li>`).join('');
+    return `<div class="page-loading-skeleton" role="status" aria-label="Loading volume timeline" aria-busy="true"><div class="skeleton-policy"><div class="skeleton-heading">${skeleton('38px', 'skeleton-square')}<div>${skeleton('110px', 'skeleton-line')}${skeleton('180px', 'skeleton-line')}</div></div>${skeleton('55%', 'skeleton-line')}${skeleton('72%', 'skeleton-line')}</div>${panel('Backup timeline', 'Loading snapshot metadata…', `<ol class="timeline">${cards}</ol>`)}</div>`;
+  }
+  if (name === 'dashboard') {
+    const metrics = Array.from({length: 6}, () => `<div class="metric skeleton-metric">${skeleton('45%', 'skeleton-line')}${skeleton('68%', 'skeleton-value')}${skeleton('58%', 'skeleton-line')}</div>`).join('');
+    return `<div class="page-loading-skeleton" role="status" aria-label="Loading dashboard" aria-busy="true"><div class="metrics">${metrics}</div>${panel('Volumes', 'Loading volume metadata…', skeletonTable(['Volume', 'Node', 'Last backup', 'Retention', 'Status']))}</div>`;
+  }
+  if (name === 'targets') return `<div class="page-loading-skeleton" role="status" aria-label="Loading volumes" aria-busy="true">${panel('All volumes', 'Loading volume metadata…', skeletonTable(['Volume', 'Node', 'Last backup', 'Retention', 'Status']))}</div>`;
+  if (name === 'nodes') return `<div class="page-loading-skeleton" role="status" aria-label="Loading nodes" aria-busy="true">${panel('All nodes', 'Loading node metadata…', skeletonTable(['Node', 'Status', 'Volumes', 'Last heartbeat']))}</div>`;
+  return `<div class="page-loading-skeleton" role="status" aria-label="Loading repository" aria-busy="true">${panel('Repository', 'Loading repository metadata…', `<dl class="repository-details">${Array.from({length: 4}, () => `<div>${skeleton('90px', 'skeleton-line')}${skeleton('125px', 'skeleton-value')}</div>`).join('')}</dl>`)}${panel('Data checks', '', `<div class="health-state">${skeleton('9px', 'skeleton-square')}<div>${skeleton('180px', 'skeleton-line')}${skeleton('75%', 'skeleton-line')}</div></div>`)}</div>`;
 }
 function table(headers, rows, emptyMessage) {
   if (!rows.length) return `<div class="empty">${escapeHTML(emptyMessage)}</div>`;
@@ -156,6 +177,7 @@ function volumeList(targets) {
   return panel('All volumes', 'Select a volume to review its policy and backup timeline.', `${search}<div id="volume-table">${targetTable(targets)}</div>`);
 }
 function retentionLabels(item) {
+  if (item.retention_pending) return '<span class="retention-skeleton" aria-hidden="true"><span class="skeleton" style="--skeleton-width:112px"></span></span>';
   if (!Array.isArray(item.retention_reasons)) return '<span class="badge neutral">Not evaluated</span>';
   const labels = [];
   if (item.retention_reasons.includes('daily')) labels.push('<span class="retention-badge daily">Daily</span>');
@@ -222,8 +244,8 @@ function repositoryView(repository, check, status) {
   const summary = status?.data || {};
   const healthCard = `<div class="health-state"><span class="health-dot unknown"></span><div><strong>Integrity-check history ${escapeHTML(health.status || 'unknown')}</strong><p>${escapeHTML(health.detail || 'No durable check history is available.')}</p></div></div>`;
   const size = repo.size_bytes ?? summary.repository_size_bytes;
-  const sizeState = size === undefined || size === null ? 'Calculating…' : '';
-  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(shortenID(repo.id || summary.repository_id))}</dd></div><div><dt>Repository size</dt><dd><span id="repository-size">${formatBytes(size)}</span> <small id="repository-size-state" aria-live="polite">${escapeHTML(sizeState)}</small></dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
+  const sizeValue = size === undefined || size === null ? skeleton('112px', 'skeleton-value') : formatBytes(size);
+  const details = `<dl class="repository-details"><div><dt>Repository ID</dt><dd>${display(shortenID(repo.id || summary.repository_id))}</dd></div><div><dt>Repository size</dt><dd><span id="repository-size">${sizeValue}</span> <small id="repository-size-state" aria-live="polite"></small></dd></div><div><dt>Snapshots</dt><dd>${display(summary.snapshot_count)}</dd></div><div><dt>Volumes</dt><dd>${display(summary.targets)}</dd></div></dl>`;
   return `${panel('Repository', 'Read-only repository summary.', details)}${panel('Data checks', 'The UI reports recorded information and never starts a check.', healthCard)}${actionPanel([{name:'prune',label:'Prune now',role:'Admin'},{name:'release',label:'Release lease',role:'Admin'}])}`;
 }
 function setAvatarFallback() {
@@ -258,7 +280,7 @@ async function loadUserProfile() {
 function setUserMenuOpen(open) {
   userMenuPanel.hidden = !open;
   userMenuTrigger.setAttribute('aria-expanded', String(open));
-  if (open) userMenuPanel.querySelector('[role="menuitem"]')?.focus();
+  if (open) themeSelect.focus();
   else userMenuTrigger.focus();
 }
 userMenuTrigger.addEventListener('click', () => setUserMenuOpen(userMenuPanel.hidden));
@@ -284,10 +306,49 @@ async function loadRepositorySize(sequence, forceRefresh) {
     }
   } catch (_) {
     if (sequence !== requestSequence) return;
+    const value = content.querySelector('#repository-size');
+    if (value) value.textContent = '—';
     const state = content.querySelector('#repository-size-state');
     if (state) state.textContent = currentView === 'dashboard' ? ' · Size unavailable' : 'Size unavailable';
   } finally {
     if (repositorySizeController === controller) repositorySizeController = null;
+  }
+}
+function applyVolumeRetention(sequence, target, reasons, evaluatedAt = null) {
+  if (sequence !== requestSequence || currentView !== 'volume' || selectedVolume !== target) return;
+  for (const item of volumeSnapshots || []) {
+    item.retention_pending = false;
+    item.retention_reasons = reasons && Array.isArray(reasons[item.id]) ? reasons[item.id] : null;
+    item.retention_evaluated_at = reasons ? evaluatedAt : null;
+  }
+  content.innerHTML = renderVolumeTimeline();
+}
+async function loadVolumeRetention(sequence, target, forceRefresh = false) {
+  try {
+    const body = await load(`/api/v1/targets/${encodeURIComponent(target)}/retention`, forceRefresh);
+    if (sequence !== requestSequence || currentView !== 'volume' || selectedVolume !== target) return;
+    const data = body.data || {};
+    const reasons = data.reasons;
+    const snapshotIDs = data.snapshot_ids;
+    if (!reasons || typeof reasons !== 'object' || !snapshotIDs || typeof snapshotIDs !== 'object') {
+      applyVolumeRetention(sequence, target, null);
+      return;
+    }
+    const renderedIDs = new Set((volumeSnapshots || []).map(item => item.id));
+    const reasonIDs = Object.keys(reasons);
+    if (renderedIDs.size !== Object.keys(snapshotIDs).length || renderedIDs.size !== reasonIDs.length) {
+      applyVolumeRetention(sequence, target, null);
+      return;
+    }
+    for (const id of renderedIDs) {
+      if (!snapshotIDs[id] || !Object.prototype.hasOwnProperty.call(reasons, id)) {
+        applyVolumeRetention(sequence, target, null);
+        return;
+      }
+    }
+    applyVolumeRetention(sequence, target, reasons, data.evaluated_at || null);
+  } catch (_) {
+    applyVolumeRetention(sequence, target, null);
   }
 }
 async function view(name, forceRefresh = false) {
@@ -308,9 +369,9 @@ async function view(name, forceRefresh = false) {
     button.classList.toggle('active', active);
     if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
   });
-  const keepPreviousView = forceRefresh && previousContent && !previousContent.includes('loading');
-  if (!keepPreviousView) {
-    content.innerHTML = '<div class="panel"><div class="loading">Loading…</div></div>';
+  const keepPreviousView = forceRefresh && previousContent && !previousContent.includes('page-loading-skeleton');
+  if (forceRefresh || !keepPreviousView) {
+    content.innerHTML = pageSkeleton(name);
     previewNotice.hidden = true;
     document.querySelector('#last-updated').textContent = '';
   }
@@ -318,6 +379,7 @@ async function view(name, forceRefresh = false) {
     let body;
     let rendered;
     let needsRepositorySize = false;
+    let retentionRefresh = null;
     if (name === 'dashboard') {
       const [status, check] = await Promise.all([
         load('/api/v1/status?metadata=1', forceRefresh), load('/api/v1/repository/check', forceRefresh),
@@ -344,21 +406,29 @@ async function view(name, forceRefresh = false) {
       if (name === 'volume') {
         const snapshots = items(body.data, 'snapshots');
         volumeSnapshots = snapshots === null ? null : snapshots.filter(item => !item.target || item.target === selectedVolume);
+        for (const item of volumeSnapshots || []) {
+          item.retention_pending = true;
+          item.retention_reasons = null;
+        }
         volumeRetention = typeof body.data?.retention === 'string' ? body.data.retention : null;
         if (volumeSnapshots && !volumeSnapshots.some(item => item.id === selectedSnapshot)) selectedSnapshot = '';
         rendered = renderVolumeTimeline();
+        retentionRefresh = loadVolumeRetention(sequence, selectedVolume, forceRefresh);
       }
       if (name === 'nodes') rendered = panel('All nodes', 'Nodes associated with your backups.', nodeTable(items(body.data, 'nodes')));
     }
     if (sequence !== requestSequence) return;
     content.innerHTML = rendered;
-    if (needsRepositorySize) void loadRepositorySize(sequence, forceRefresh);
+    const repositorySizeRefresh = needsRepositorySize ? loadRepositorySize(sequence, forceRefresh) : null;
     previewNotice.hidden = body?.refresh?.source !== 'mock';
     if (body?.refresh?.refreshed_at) {
       const refreshed = formatUTC(body.refresh.refreshed_at);
       const lastUpdated = document.querySelector('#last-updated');
       lastUpdated.classList.toggle('stale', Boolean(body.refresh.stale));
       lastUpdated.textContent = body.refresh.stale ? `Cached data · last refreshed ${refreshed} · refresh needed` : `Updated ${refreshed}`;
+    }
+    if (forceRefresh) {
+      await Promise.all([repositorySizeRefresh, retentionRefresh].filter(Boolean));
     }
   } catch (error) {
     if (sequence !== requestSequence) return;
@@ -374,7 +444,20 @@ async function view(name, forceRefresh = false) {
   }
 }
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => view(button.dataset.view)));
-document.querySelector('#refresh').addEventListener('click', () => view(currentView, true));
+const refreshButton = document.querySelector('#refresh');
+refreshButton.addEventListener('click', async () => {
+  if (refreshButton.disabled) return;
+  refreshButton.disabled = true;
+  refreshButton.setAttribute('aria-busy', 'true');
+  refreshButton.setAttribute('aria-label', 'Refreshing data');
+  try {
+    await view(currentView, true);
+  } finally {
+    refreshButton.disabled = false;
+    refreshButton.setAttribute('aria-busy', 'false');
+    refreshButton.setAttribute('aria-label', 'Refresh data');
+  }
+});
 
 function initialActionRequest(action) {
   const latestNode = [...(volumeSnapshots || [])].sort((a, b) => Date.parse(b.time) - Date.parse(a.time)).find(item => item.node)?.node || '';

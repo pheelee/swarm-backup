@@ -321,7 +321,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/auth/login", s.login)
 	mux.HandleFunc("/auth/callback", s.callback)
 	mux.HandleFunc("/auth/logout", s.logout)
-	mux.HandleFunc("/auth/signed-out", s.signedOut)
 	mux.HandleFunc("/api/v1/session", s.requireViewer(s.sessionInfo))
 	mux.HandleFunc("/api/v1/status", s.requireViewer(s.status))
 	mux.HandleFunc("/api/v1/targets", s.requireViewer(s.targets))
@@ -457,16 +456,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		s.sessionMu.Unlock()
 	}
 	clearCookie(w, sessionCookieName, "/", s.config.CookieSecure)
-	http.Redirect(w, r, "/auth/signed-out", http.StatusSeeOther)
-}
-
-func (s *Server) signedOut(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		s.writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed", Refresh{})
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Signed out</title><body><main><h1>You are signed out</h1><p>Your swarm-backup UI session has ended.</p><a href=\"/auth/login\">Sign in again</a></main></body></html>"))
+	http.Redirect(w, r, "/auth/login", http.StatusSeeOther)
 }
 
 func clearCookie(w http.ResponseWriter, name, path string, secure bool) {
@@ -860,6 +850,43 @@ func (s *Server) targets(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) targetRoute(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) == 5 && parts[3] != "" && parts[4] == "retention" {
+		target, err := url.PathUnescape(parts[3])
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "INVALID_TARGET", "Invalid target", Refresh{})
+			return
+		}
+		value, refresh, err := s.cached(r.Context(), r, "retention:"+target, func(ctx context.Context) (any, error) {
+			reasons, err := s.repo.Retention(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			snapshots, err := s.repo.SnapshotMetadata(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			ids := make(map[string]bool, len(snapshots))
+			for _, item := range snapshots {
+				ids[item.ID] = true
+			}
+			if len(reasons) != len(ids) {
+				return nil, errors.New("retention evaluation does not cover the snapshot inventory")
+			}
+			for id := range reasons {
+				if !ids[id] {
+					return nil, errors.New("retention evaluation contains an inconsistent snapshot set")
+				}
+			}
+			evaluatedAt := s.now().UTC()
+			return map[string]any{"target": target, "reasons": reasons, "snapshot_ids": ids, "evaluated_at": evaluatedAt}, nil
+		})
+		if err != nil {
+			s.repositoryError(w, err, refresh)
+			return
+		}
+		s.writeJSON(w, http.StatusOK, value, nil, refresh)
+		return
+	}
 	if len(parts) == 4 && parts[3] != "" {
 		target, err := url.PathUnescape(parts[3])
 		if err != nil {
