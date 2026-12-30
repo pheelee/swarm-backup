@@ -199,3 +199,58 @@ func TestE2EBackupActiveCopyExcludesMoveAndPrune(t *testing.T) {
 		t.Fatalf("unexpected persisted check status: %+v", st)
 	}
 }
+
+func TestE2EForgetTarget(t *testing.T) {
+	env := newE2EEnv(t, nil)
+	env.initRepo(t)
+
+	volDir := env.cluster.addVolume(t, "node-a", "test-backup_nginx_data", map[string]string{
+		"backup.enable":      "true",
+		"backup.consistency": "crash",
+		"backup.retention":   "7/4",
+	}, nil)
+	if err := os.WriteFile(filepath.Join(volDir, "index.html"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.cluster.addReplicatedService("nginx", "node-a", "test-backup_nginx_data", 1)
+
+	res, apiErr := env.runAction(t, "backup", ui.ActionRequest{
+		Node:   "node-a",
+		Target: "volume:test-backup_nginx_data",
+	})
+	if apiErr != nil || res == nil || res.Status != "completed" {
+		t.Fatalf("backup failed: res=%+v err=%+v", res, apiErr)
+	}
+
+	var before struct {
+		Data struct {
+			Snapshots []struct {
+				ID string `json:"id"`
+			} `json:"snapshots"`
+		} `json:"data"`
+	}
+	env.apiGET(t, "/api/v1/targets/volume:test-backup_nginx_data/snapshots", &before)
+	if len(before.Data.Snapshots) != 1 {
+		t.Fatalf("expected 1 snapshot before forget, got %d", len(before.Data.Snapshots))
+	}
+
+	res, apiErr = env.runAction(t, "forget", ui.ActionRequest{
+		Target: "volume:test-backup_nginx_data",
+	})
+	if apiErr != nil || res == nil || res.Status != "completed" {
+		t.Fatalf("forget failed: res=%+v err=%+v", res, apiErr)
+	}
+
+	// Verify cache was invalidated without needing ?refresh=1.
+	var after struct {
+		Data struct {
+			Snapshots []struct {
+				ID string `json:"id"`
+			} `json:"snapshots"`
+		} `json:"data"`
+	}
+	env.apiGET(t, "/api/v1/targets/volume:test-backup_nginx_data/snapshots", &after)
+	if len(after.Data.Snapshots) != 0 {
+		t.Fatalf("expected 0 snapshots after forget, got %d", len(after.Data.Snapshots))
+	}
+}

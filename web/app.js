@@ -803,6 +803,12 @@ if (actionDialog && actionForm) {
         if (actionDialog.open) actionDialog.close();
         return;
       }
+      if (actionPreflight) {
+        actionPreflight = null;
+        actionSubmit.textContent = 'Re-run preflight';
+      } else {
+        actionSubmit.textContent = 'Run preflight';
+      }
       showActionError(error.message);
       actionSubmit.disabled = false;
     }

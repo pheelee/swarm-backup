@@ -38,6 +38,9 @@ func ForgetTarget(ctx context.Context, client Restic, target string) (int, error
 		return 0, nil
 	}
 	sort.Strings(ids)
+	if _, err := client.Run(ctx, "unlock"); err != nil {
+		return 0, fmt.Errorf("unlock repository before forgetting target %s: %w", target, err)
+	}
 	if _, err := client.Run(ctx, "forget", ids...); err != nil {
 		return 0, fmt.Errorf("forget snapshots for target %s: %w", target, err)
 	}

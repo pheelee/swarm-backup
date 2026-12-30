@@ -34,6 +34,7 @@ func TestForgetTargetRemovesOnlyExactTargetSnapshotsWithoutPrune(t *testing.T) {
 	}
 	want := [][]string{
 		{"snapshots", "--tag", "sb", "--json"},
+		{"unlock"},
 		{"forget", "backup-db", "safety-db"},
 	}
 	if !reflect.DeepEqual(client.calls, want) {
@@ -72,16 +73,21 @@ type forgetRestic struct {
 	snapshots []json.RawMessage
 	calls     [][]string
 	listErr   error
+	unlockErr error
 	forgetErr error
 }
 
 func (r *forgetRestic) Run(_ context.Context, command string, args ...string) (restic.Result, error) {
 	call := append([]string{command}, args...)
 	r.calls = append(r.calls, call)
-	if command == "forget" {
+	switch command {
+	case "unlock":
+		return restic.Result{}, r.unlockErr
+	case "forget":
 		return restic.Result{}, r.forgetErr
+	default:
+		return restic.Result{}, errors.New("unexpected command")
 	}
-	return restic.Result{}, errors.New("unexpected command")
 }
 
 func (r *forgetRestic) RunJSON(_ context.Context, command string, args ...string) ([]json.RawMessage, error) {

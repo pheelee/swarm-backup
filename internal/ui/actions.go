@@ -293,10 +293,10 @@ func (s *Server) actionExecute(w http.ResponseWriter, r *http.Request, session S
 		s.writeError(w, http.StatusInternalServerError, "ACTION_ERROR", "Unable to start action", Refresh{})
 		return
 	}
-	auditStatus, auditClass := "refused", "permanent"
+	auditStatus, auditClass, auditErr := "refused", "permanent", ""
 	defer func() {
-		log.Printf("event=ui_action subject=%q role=%q action=%q target=%q node=%q snapshot=%q run_id=%q result=%q error_class=%q",
-			auditValue(session.Subject), session.Role, action, auditValue(request.Target), auditValue(request.Node), auditValue(request.Snapshot), runID, auditStatus, auditClass)
+		log.Printf("event=ui_action subject=%q role=%q action=%q target=%q node=%q snapshot=%q run_id=%q result=%q error_class=%q error=%q",
+			auditValue(session.Subject), session.Role, action, auditValue(request.Target), auditValue(request.Node), auditValue(request.Snapshot), runID, auditStatus, auditClass, auditValue(auditErr))
 	}()
 	if !request.Acknowledged || request.PreflightID == "" {
 		s.writeError(w, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "A current preflight and checkbox acknowledgment are required", Refresh{})
@@ -353,7 +353,10 @@ func (s *Server) actionExecute(w http.ResponseWriter, r *http.Request, session S
 		} else if errors.Is(runErr, context.DeadlineExceeded) {
 			code = "ACTION_TIMEOUT"
 		}
-		resultError = map[string]any{"code": code, "message": redactActionError(runErr), "retryable": failure.Classify(runErr) == failure.Transient}
+		auditErr = redactActionError(runErr)
+		resultError = map[string]any{"code": code, "message": auditErr, "retryable": failure.Classify(runErr) == failure.Transient}
+	} else {
+		s.invalidateCache()
 	}
 	auditStatus, auditClass = status, actionErrorClass(runErr)
 	data := actionResponse{Status: status, RunID: runID, Result: map[string]any{"output": result, "detail": detail}, Error: resultError}
@@ -362,6 +365,12 @@ func (s *Server) actionExecute(w http.ResponseWriter, r *http.Request, session S
 		statusCode = http.StatusBadGateway
 	}
 	s.writeJSON(w, statusCode, data, nil, Refresh{Source: "action"})
+}
+
+func (s *Server) invalidateCache() {
+	s.cacheMu.Lock()
+	clear(s.cache)
+	s.cacheMu.Unlock()
 }
 
 func (s *Server) purgeActionPreflightsLocked(now time.Time) {
