@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install pinned linter and protobuf tools
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          go install github.com/bufbuild/buf/cmd/buf@v1.76.0
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
+      - name: Install checksum-verified restic for E2E tests
+        run: |
+          set -eu
+          archive="/tmp/restic_0.18.1_linux_amd64.bz2"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/restic/restic/releases/download/v0.18.1/restic_0.18.1_linux_amd64.bz2" \
+            --output "${archive}"
+          printf '%s  %s\n' "680838f19d67151adba227e1570cdd8af12c19cf1735783ed1ba928bc41f363d" "${archive}" | sha256sum -c -
+          bunzip2 --stdout "${archive}" | sudo tee /usr/local/bin/restic >/dev/null
+          sudo chmod 0755 /usr/local/bin/restic
+          restic version
+      - name: Check protobuf definitions and generated code
+        run: make proto-check
+      - name: Lint, test, and build
+        run: make lint test build
+      - name: Check static UI JavaScript syntax
+        run: node --check web/app.js
+      - name: Cross-build arm64 binary
+        run: GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/swarm-backup
+
+  image-check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - amd64
+          - arm64
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build single-image filesystem
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: swarm-backup
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=out
+      - name: Verify binary architecture
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          for binary in out/usr/local/bin/swarm-backup out/usr/local/bin/restic; do
+            machine="$(readelf -h "${binary}" | sed -n 's/.*Machine: *//p')"
+            case "${TARGET_ARCH}:${machine}" in
+              amd64:"Advanced Micro Devices X86-64"|arm64:AArch64) ;;
+              *) echo "unexpected ELF architecture for ${binary}: ${machine}" >&2; exit 1 ;;
+            esac
+          done
+          tmp_mode="$(stat -c '%a' out/tmp)"
+          if [ "${tmp_mode}" != "1777" ]; then
+            echo "expected /tmp mode 1777, got ${tmp_mode}" >&2
+            exit 1
+          fi
+          if [ "${TARGET_ARCH}" = "amd64" ]; then
+            out/usr/local/bin/restic version
+            out/usr/local/bin/swarm-backup --help
+          fi
+
+  publish:
+    if: github.event_name == 'push'
+    needs:
+      - verify
+      - image-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=sha
+      - name: Publish multi-arch swarm-backup image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: swarm-backup
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

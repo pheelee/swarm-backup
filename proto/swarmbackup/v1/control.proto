@@ -1,0 +1,308 @@
+syntax = "proto3";
+
+package swarmbackup.v1;
+
+option go_package = "github.com/pheelee/swarm-backup/internal/gen/swarmbackup/v1;swarmbackupv1";
+
+import "google/protobuf/timestamp.proto";
+
+// ControlService defines the gRPC control plane between agents and the manager
+// over the encrypted sb-control overlay network.
+service ControlService {
+  // Connect establishes a persistent outbound bidirectional stream from an
+  // agent to the manager for registration, heartbeats, local volume inventory,
+  // operation dispatch, progress streaming, and results.
+  rpc Connect(stream ConnectRequest) returns (stream ConnectResponse);
+
+  // AcquireLease quiesces consuming Swarm services and grants a renewable lease.
+  rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
+
+  // RenewLease extends an active quiesce lease by its TTL up to max_until.
+  rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+
+  // ReleaseLease restores quiesced services and ends the lease.
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
+}
+
+enum VolumeStatus {
+  VOLUME_STATUS_UNSPECIFIED = 0;
+  VOLUME_STATUS_OPTED_IN = 1;
+  VOLUME_STATUS_DISABLED = 2;
+  VOLUME_STATUS_UNLABELED = 3;
+  VOLUME_STATUS_INVALID = 4;
+}
+
+enum OperationStatus {
+  OPERATION_STATUS_UNSPECIFIED = 0;
+  OPERATION_STATUS_COMPLETED = 1;
+  OPERATION_STATUS_FAILED = 2;
+  OPERATION_STATUS_CANCELLED = 3;
+  OPERATION_STATUS_REFUSED = 4;
+}
+
+enum ErrorClass {
+  ERROR_CLASS_UNSPECIFIED = 0;
+  ERROR_CLASS_TRANSIENT = 1;
+  ERROR_CLASS_PERMANENT = 2;
+}
+
+enum LeasePurpose {
+  LEASE_PURPOSE_UNSPECIFIED = 0;
+  LEASE_PURPOSE_BACKUP = 1;
+  LEASE_PURPOSE_RESTORE = 2;
+  LEASE_PURPOSE_RELABEL = 3;
+}
+
+enum LeaseReleaseResult {
+  LEASE_RELEASE_RESULT_UNSPECIFIED = 0;
+  LEASE_RELEASE_RESULT_OK = 1;
+  LEASE_RELEASE_RESULT_FAILED = 2;
+}
+
+message ConnectRequest {
+  oneof payload {
+    RegisterRequest register = 1;
+    Heartbeat heartbeat = 2;
+    VolumeInventory volume_inventory = 3;
+    OperationProgress operation_progress = 4;
+    OperationResult operation_result = 5;
+  }
+}
+
+message ConnectResponse {
+  oneof payload {
+    RegisterAck register_ack = 1;
+    RequestInventory request_inventory = 2;
+    DispatchOperation dispatch_operation = 3;
+    CancelOperation cancel_operation = 4;
+  }
+}
+
+message RegisterRequest {
+  string node_id = 1;
+  string hostname = 2;
+  string arch = 3;
+  string agent_version = 4;
+}
+
+message RegisterAck {
+  int32 heartbeat_interval_seconds = 1;
+}
+
+message ScheduledRunSummary {
+  string run_id = 1;
+  google.protobuf.Timestamp started_at = 2;
+  google.protobuf.Timestamp finished_at = 3;
+  string status = 4;
+  int32 active_targets = 5;
+  int32 inactive_targets = 6;
+  int32 failed_targets = 7;
+  string last_error = 8;
+}
+
+message Heartbeat {
+  google.protobuf.Timestamp sent_at = 1;
+  bool docker_healthy = 2;
+  ScheduledRunSummary last_scheduled_run = 3;
+}
+
+message LocalVolume {
+  string name = 1;
+  google.protobuf.Timestamp created_at = 2;
+  map<string, string> labels = 3;
+  map<string, string> driver_opts = 4;
+  VolumeStatus status = 5;
+  string validation_error = 6;
+  bool active = 7;
+  int32 running_containers = 8;
+  string effective_retention = 9;
+  string effective_consistency = 10;
+  repeated string effective_excludes = 11;
+}
+
+message VolumeInventory {
+  google.protobuf.Timestamp observed_at = 1;
+  repeated LocalVolume volumes = 2;
+}
+
+message RequestInventory {
+  string reason = 1;
+}
+
+message DispatchOperation {
+  string operation_id = 1;
+  string request_id = 2;
+  oneof spec {
+    BackupNowSpec backup_now = 3;
+    RestorePreflightSpec restore_preflight = 4;
+    RestoreSpec restore = 5;
+    RelabelPreflightSpec relabel_preflight = 6;
+    RelabelSpec relabel = 7;
+  }
+}
+
+message CancelOperation {
+  string operation_id = 1;
+  string reason = 2;
+}
+
+message OperationProgress {
+  string operation_id = 1;
+  string phase = 2;
+  string message = 3;
+  google.protobuf.Timestamp timestamp = 4;
+}
+
+message OperationResult {
+  string operation_id = 1;
+  OperationStatus status = 2;
+  string error_code = 3;
+  ErrorClass error_class = 4;
+  string message = 5;
+  oneof detail {
+    BackupResult backup = 6;
+    RestorePreflightResult restore_preflight = 7;
+    RestoreResult restore = 8;
+    RelabelPreflightResult relabel_preflight = 9;
+    RelabelResult relabel = 10;
+  }
+}
+
+message BackupNowSpec {
+  repeated string targets = 1;
+  bool include_inactive = 2;
+}
+
+message TargetBackupOutcome {
+  string target = 1;
+  string snapshot_id = 2;
+  string status = 3;
+  string error_code = 4;
+  ErrorClass error_class = 5;
+  string message = 6;
+  uint64 bytes_added = 7;
+}
+
+message BackupResult {
+  string run_id = 1;
+  int32 succeeded = 2;
+  int32 failed = 3;
+  int32 inactive = 4;
+  repeated TargetBackupOutcome outcomes = 5;
+}
+
+message LocalConsumer {
+  string container_id = 1;
+  string container_name = 2;
+  string state = 3;
+  bool running = 4;
+  string service_id = 5;
+  string service_name = 6;
+  string task_id = 7;
+}
+
+message RestorePreflightSpec {
+  string target = 1;
+  string destination_volume = 2;
+}
+
+message RestorePreflightResult {
+  string volume_name = 1;
+  bool exists = 2;
+  bool empty = 3;
+  repeated LocalConsumer consumers = 4;
+  map<string, string> current_labels = 5;
+}
+
+message RestoreSpec {
+  string target = 1;
+  string snapshot_id = 2;
+  string destination_volume = 3;
+  bool overwrite = 4;
+  bool safety_copy = 5;
+  bool force = 6;
+  bool quiesce = 7;
+  string source_path = 8;
+  map<string, string> snapshot_labels = 9;
+}
+
+message RestoreResult {
+  string destination_volume = 1;
+  string snapshot_id = 2;
+  string safety_snapshot_id = 3;
+  bool created_volume = 4;
+  bool verified = 5;
+  int64 files_verified = 6;
+}
+
+message RelabelPreflightSpec {
+  string volume_name = 1;
+  map<string, string> set_labels = 2;
+  repeated string unset_labels = 3;
+}
+
+message RelabelPreflightResult {
+  string volume_name = 1;
+  bool exists = 2;
+  bool eligible = 3;
+  string ineligible_reason = 4;
+  map<string, string> current_labels = 5;
+  map<string, string> resulting_labels = 6;
+  repeated LocalConsumer consumers = 7;
+}
+
+message RelabelSpec {
+  string volume_name = 1;
+  map<string, string> set_labels = 2;
+  repeated string unset_labels = 3;
+  bool force = 4;
+  bool quiesce = 5;
+}
+
+message RelabelResult {
+  string volume_name = 1;
+  string confirmed_snapshot_id = 2;
+  map<string, string> applied_labels = 3;
+  bool volume_removed = 4;
+  bool verified = 5;
+}
+
+message LeasedService {
+  string id = 1;
+  string name = 2;
+  string action = 3;
+}
+
+message AcquireLeaseRequest {
+  string target = 1;
+  string node_id = 2;
+  LeasePurpose purpose = 3;
+  string consistency = 4;
+  string request_id = 5;
+}
+
+message AcquireLeaseResponse {
+  string lease_id = 1;
+  int32 ttl_seconds = 2;
+  google.protobuf.Timestamp max_until = 3;
+  repeated LeasedService services = 4;
+}
+
+message RenewLeaseRequest {
+  string lease_id = 1;
+}
+
+message RenewLeaseResponse {
+  int32 ttl_seconds = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message ReleaseLeaseRequest {
+  string lease_id = 1;
+  LeaseReleaseResult result = 2;
+  string message = 3;
+}
+
+message ReleaseLeaseResponse {
+  bool released = 1;
+}
