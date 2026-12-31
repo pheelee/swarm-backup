@@ -168,7 +168,7 @@ func runWithConfig(ctx context.Context, cfg config.Config, secretStore *secrets.
 		return err
 	}
 	go func() {
-		_ = pruneScheduler.Run(ctx, &scheduler.RunGuard{}, nil, func(runCtx context.Context) error {
+		if err := pruneScheduler.Run(ctx, &scheduler.RunGuard{}, nil, func(runCtx context.Context) error {
 			analysis, runErr := pruneSvc.Run(runCtx)
 			if runErr != nil {
 				return runErr
@@ -181,7 +181,9 @@ func runWithConfig(ctx context.Context, cfg config.Config, secretStore *secrets.
 			return logger.Error("scheduled prune failed", logging.F("error", secretStore.Redact(runErr.Error())))
 		}, func() error {
 			return logger.Info("scheduled prune skipped because previous run is active")
-		})
+		}); err != nil {
+			_ = logger.Error("prune scheduler exited", logging.F("error", secretStore.Redact(err.Error())))
+		}
 	}()
 
 	controlSrv := grpcserver.NewServer(quiesceGRPCAdapter{quiescer: quiescer}, grpcserver.Options{})

@@ -95,6 +95,33 @@ func TestRunGuardPreventsOverlappingRuns(t *testing.T) {
 	}
 }
 
+func TestSchedulerRunAllowsNilHeartbeat(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 30, 4, 59, 0, 0, time.UTC)}
+	s, err := New("0 5 * * *", "manager", 0, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runs := 0
+	err = s.Run(ctx, &RunGuard{}, nil, func(context.Context) error {
+		runs++
+		cancel()
+		return nil
+	}, func(err error) error {
+		return err
+	}, func() error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Run() with nil heartbeat returned error: %v", err)
+	}
+	if runs != 1 {
+		t.Fatalf("Run() executed %d times, want 1", runs)
+	}
+}
+
 func TestHeartbeatIsFreshForTwiceInterval(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)}
 	heartbeat, err := NewHeartbeat(filepath.Join(t.TempDir(), "heartbeat"), time.Minute, clock)

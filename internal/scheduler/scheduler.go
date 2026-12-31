@@ -94,18 +94,20 @@ func (s *Scheduler) Run(
 	onError func(error) error,
 	onSkip func() error,
 ) error {
-	if ctx == nil || s == nil || guard == nil || heartbeat == nil || run == nil || onSkip == nil {
-		return errors.New("scheduler, run guard, heartbeat, callbacks, and context are required")
+	if ctx == nil || s == nil || guard == nil || run == nil || onSkip == nil {
+		return errors.New("scheduler, run guard, callbacks, and context are required")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	heartbeatErrors := make(chan error, 1)
-	go func() {
-		if err := heartbeat.Run(runCtx); err != nil {
-			heartbeatErrors <- err
-			cancel()
-		}
-	}()
+	if heartbeat != nil {
+		go func() {
+			if err := heartbeat.Run(runCtx); err != nil {
+				heartbeatErrors <- err
+				cancel()
+			}
+		}()
+	}
 	for {
 		_, err := s.WaitNext(runCtx)
 		if err != nil {
