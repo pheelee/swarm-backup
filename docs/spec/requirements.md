@@ -189,7 +189,7 @@ Conventions:
 
 - **R15.1** The README shall explain that a service scaled to 0 leaves its volumes unused, that `docker volume prune --all` deletes them, and shall give safe practice (no `--all`, or `--filter label!=backup.enable=true`). [M]
 - **R15.2** The manager shall flag a target as **stale** when its newest `kind=backup` snapshot is older than a configurable threshold (`SB_STALE_AFTER`, default `36h`), surfacing it in the Web UI and alerting during prune runs. [U, I]
-- **R15.3** The manager shall flag a target as **duplicate** when, within the staleness window, its snapshots come from more than one node with different volume creation times (`≥ 2` snapshots from each node in the window so a one-run planned move overlap does not false-alert), surfacing it in the Web UI and alerting during prune runs. [U]
+- **R15.3** The manager shall flag a target as **duplicate** when, within the staleness window, its snapshots come from more than one node with different volume creation times (`≥ 2` snapshots from each node in the window so a one-run planned move overlap does not false-alert), surfacing it in the Web UI and alerting during prune runs. In addition, the Web UI status and targets endpoints shall flag a target as **duplicate** (and populate `active_copies` / `inactive_copies`) whenever more than one online agent currently reports an active opted-in local volume for that target, so duplicate active copies remain visible even immediately after retention pruning. [U]
 
 ## R16 Runtime, Resource Limits, Logging, and Resilience
 
