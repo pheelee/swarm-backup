@@ -2,7 +2,7 @@ version: "3.9"
 
 services:
   manager:
-    image: ${SB_IMAGE:?set SB_IMAGE to a pinned swarm-backup image}
+    image: ${SB_IMAGE:?set SB_IMAGE to a pinned image}
     labels:
       swarm-backup.component: manager
     command: ["manager"]
@@ -65,7 +65,7 @@ services:
         condition: any
 
   agent:
-    image: ${SB_IMAGE:?set SB_IMAGE to a pinned swarm-backup image}
+    image: ${SB_IMAGE:?set SB_IMAGE to a pinned image}
     labels:
       swarm-backup.component: agent
     command: ["agent"]

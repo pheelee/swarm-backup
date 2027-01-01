@@ -51,9 +51,12 @@ func (d *Discoverer) ListInventory(ctx context.Context, selfContainerID string) 
 			item.Status = pb.VolumeStatus_VOLUME_STATUS_UNLABELED
 		}
 
-		running, err := d.runningAppContainers(ctx, volume.Name, selfContainerID)
+		running, mountedByOwn, err := d.inspectVolumeContainers(ctx, volume.Name, selfContainerID)
 		if err != nil {
 			return nil, fmt.Errorf("count running application containers for volume %q: %w", volume.Name, err)
+		}
+		if mountedByOwn && running == 0 {
+			continue
 		}
 		item.RunningContainers = int32(running)
 		item.Active = running > 0
@@ -68,31 +71,28 @@ func (d *Discoverer) ListInventory(ctx context.Context, selfContainerID string) 
 	}, nil
 }
 
-func (d *Discoverer) runningAppContainers(ctx context.Context, volumeName, selfContainerID string) (int, error) {
+func (d *Discoverer) inspectVolumeContainers(ctx context.Context, volumeName, selfContainerID string) (runningApp int, mountedBySwarmBackup bool, err error) {
 	containers, err := d.docker.ContainerList(ctx, map[string][]string{
 		"volume": {volumeName},
 		"status": {"running"},
 	})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	count := 0
 	for _, ctr := range containers {
 		if ctr.State != "running" {
-			continue
-		}
-		if selfContainerID != "" && ctr.ID == selfContainerID {
-			continue
-		}
-		if isSwarmBackupContainer(ctr) {
 			continue
 		}
 		if !mountsNamedVolume(ctr.Mounts, volumeName) {
 			continue
 		}
-		count++
+		if (selfContainerID != "" && ctr.ID == selfContainerID) || isSwarmBackupContainer(ctr) {
+			mountedBySwarmBackup = true
+			continue
+		}
+		runningApp++
 	}
-	return count, nil
+	return runningApp, mountedBySwarmBackup, nil
 }
 
 func hasAnyBackupLabel(labels map[string]string) bool {

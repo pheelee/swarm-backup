@@ -483,6 +483,20 @@ func (e *Executor) executeRelabelPreflight(
 		}
 	}
 
+	ownVolume, err := e.isSwarmBackupVolume(ctx, volName)
+	if err != nil {
+		return errorResult(opID, "PREFLIGHT_FAILED", err)
+	}
+	if ownVolume {
+		result.Eligible = false
+		result.IneligibleReason = "refusing to relabel volume mounted by swarm-backup service"
+		return &pb.OperationResult{
+			OperationId: opID,
+			Status:      pb.OperationStatus_OPERATION_STATUS_COMPLETED,
+			Detail:      &pb.OperationResult_RelabelPreflight{RelabelPreflight: result},
+		}
+	}
+
 	merged, _, err := repository.ComputeRelabelLabels(vol.Labels, spec.GetSetLabels(), spec.GetUnsetLabels(), e.DefaultRetention)
 	if err != nil {
 		result.Eligible = false
@@ -523,6 +537,14 @@ func (e *Executor) executeRelabel(
 
 	unlock := e.lockVolume(volName)
 	defer unlock()
+
+	ownVolume, err := e.isSwarmBackupVolume(ctx, volName)
+	if err != nil {
+		return errorResult(opID, "RELABEL_FAILED", err)
+	}
+	if ownVolume {
+		return failedResult(opID, "RELABEL_REFUSED", pb.ErrorClass_ERROR_CLASS_PERMANENT, "refusing to relabel volume mounted by swarm-backup service")
+	}
 
 	workCtx := ctx
 	var lease agent.Lease
@@ -755,6 +777,25 @@ func (e *Executor) createSafetySnapshot(ctx context.Context, volName, opID strin
 		return "", fmt.Errorf("create safety snapshot for %s (op %s): %w", volName, opID, err)
 	}
 	return agent.BackupSnapshotID(messages)
+}
+
+func (e *Executor) isSwarmBackupVolume(ctx context.Context, volName string) (bool, error) {
+	containers, err := e.Docker.ContainerList(ctx, map[string][]string{"volume": {volName}})
+	if err != nil {
+		return false, fmt.Errorf("list containers mounting %q: %w", volName, err)
+	}
+	for _, c := range containers {
+		if !hasVolumeMount(c.Mounts, volName) {
+			continue
+		}
+		if e.SelfContainerID != "" && c.ID == e.SelfContainerID {
+			return true, nil
+		}
+		if _, own := c.Labels["swarm-backup.component"]; own {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (e *Executor) listLocalConsumers(ctx context.Context, volName string) ([]*pb.LocalConsumer, error) {

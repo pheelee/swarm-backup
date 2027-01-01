@@ -183,8 +183,8 @@ func (c Config) Validate() error {
 	if c.StaleAfter <= 0 {
 		return errors.New("SB_STALE_AFTER must be positive")
 	}
-	if c.SafetyKeep <= 0 {
-		return errors.New("SB_SAFETY_KEEP must be positive")
+	if c.SafetyKeep <= 0 || c.SafetyKeep%time.Hour != 0 {
+		return errors.New("SB_SAFETY_KEEP must be a positive whole number of hours or days such as 12h or 30d")
 	}
 	if c.CheckDataSubsets <= 0 {
 		return errors.New("SB_CHECK_READ_DATA_SUBSETS must be positive")

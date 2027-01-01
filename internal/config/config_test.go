@@ -61,6 +61,9 @@ func TestParseRejectsInvalidConfig(t *testing.T) {
 		{name: "bad retention", values: map[string]string{"SB_DEFAULT_RETENTION": "7/-1"}},
 		{name: "zero safety retention", values: map[string]string{"SB_SAFETY_KEEP": "0d"}},
 		{name: "bad safety retention", values: map[string]string{"SB_SAFETY_KEEP": "lots"}},
+		{name: "sub-hour seconds safety retention", values: map[string]string{"SB_SAFETY_KEEP": "1s"}},
+		{name: "sub-hour minutes safety retention", values: map[string]string{"SB_SAFETY_KEEP": "30m"}},
+		{name: "fractional hour safety retention", values: map[string]string{"SB_SAFETY_KEEP": "1h30m"}},
 		{name: "zero data check cycle", values: map[string]string{"SB_CHECK_READ_DATA_SUBSETS": "0"}},
 	}
 	for _, tt := range tests {

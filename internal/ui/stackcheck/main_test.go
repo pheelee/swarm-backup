@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -43,6 +44,16 @@ func TestBackupStackInvariants(t *testing.T) {
 	} {
 		if !strings.Contains(agt, required) {
 			t.Errorf("agent service is missing %q", required)
+		}
+	}
+
+	// Docker CLI's `docker stack` template parser misparses hyphens inside ${VAR:?err}
+	// error messages (e.g. "swarm-backup"), causing the expression to evaluate to the
+	// trailing text even when VAR is set.
+	re := regexp.MustCompile(`\$\{[A-Za-z0-9_]+:\?([^}]+)\}`)
+	for _, match := range re.FindAllStringSubmatch(stack, -1) {
+		if strings.Contains(match[1], "-") {
+			t.Errorf("placeholder %q contains '-' in error message, which breaks docker stack interpolation", match[0])
 		}
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/pheelee/swarm-backup/internal/checkstatus"
 	"github.com/pheelee/swarm-backup/internal/config"
 	"github.com/pheelee/swarm-backup/internal/failure"
+	pb "github.com/pheelee/swarm-backup/internal/gen/swarmbackup/v1"
 	"github.com/pheelee/swarm-backup/internal/repository"
 	"github.com/pheelee/swarm-backup/internal/snapshot"
 	"github.com/pheelee/swarm-backup/web"
@@ -837,6 +838,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		s.repositoryError(w, err, refresh)
 		return
 	}
+	if statusMap, ok := value.(map[string]any); ok {
+		value = s.enrichStatusWithLiveCopies(statusMap)
+	}
 	s.writeJSON(w, http.StatusOK, value, nil, refresh)
 }
 func (s *Server) targets(w http.ResponseWriter, r *http.Request) {
@@ -869,6 +873,9 @@ func (s *Server) targets(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.repositoryError(w, err, refresh)
 		return
+	}
+	if targetList, ok := value.([]map[string]any); ok {
+		value, _ = s.enrichTargetsWithLiveCopies(targetList)
 	}
 	s.writeJSON(w, http.StatusOK, value, nil, refresh)
 }
@@ -986,6 +993,118 @@ func targetResponse(target repository.TargetInfo) map[string]any {
 		retention = target.Retention.String()
 	}
 	return map[string]any{"target": target.Target, "last_backup": utcPointer(target.LastBackup), "node": target.Node, "size_bytes": target.Size, "snapshot_count": target.SnapshotCount, "consistency": target.Consistency, "retention": retention, "stale": target.Stale, "duplicate": target.Duplicate, "active_copies": nil, "inactive_copies": nil}
+}
+
+func (s *Server) liveTargetCopies() (active, inactive map[string][]string) {
+	if s.live == nil {
+		return nil, nil
+	}
+	activeSets := make(map[string]map[string]struct{})
+	inactiveSets := make(map[string]map[string]struct{})
+	for _, agent := range s.live.Agents() {
+		if !agent.Online {
+			continue
+		}
+		node := agent.Hostname
+		if node == "" {
+			node = agent.NodeID
+		}
+		if node == "" {
+			continue
+		}
+		for _, vol := range agent.Volumes {
+			if vol.GetStatus() != pb.VolumeStatus_VOLUME_STATUS_OPTED_IN {
+				continue
+			}
+			target := "volume:" + vol.GetName()
+			if vol.GetActive() {
+				if activeSets[target] == nil {
+					activeSets[target] = make(map[string]struct{})
+				}
+				activeSets[target][node] = struct{}{}
+			} else {
+				if inactiveSets[target] == nil {
+					inactiveSets[target] = make(map[string]struct{})
+				}
+				inactiveSets[target][node] = struct{}{}
+			}
+		}
+	}
+	active = make(map[string][]string, len(activeSets))
+	for target, set := range activeSets {
+		nodes := make([]string, 0, len(set))
+		for n := range set {
+			nodes = append(nodes, n)
+		}
+		sort.Strings(nodes)
+		active[target] = nodes
+	}
+	inactive = make(map[string][]string, len(inactiveSets))
+	for target, set := range inactiveSets {
+		nodes := make([]string, 0, len(set))
+		for n := range set {
+			nodes = append(nodes, n)
+		}
+		sort.Strings(nodes)
+		inactive[target] = nodes
+	}
+	return active, inactive
+}
+
+func (s *Server) enrichTargetsWithLiveCopies(items []map[string]any) ([]map[string]any, int) {
+	if s.live == nil {
+		dups := 0
+		for _, item := range items {
+			if dup, _ := item["duplicate"].(bool); dup {
+				dups++
+			}
+		}
+		return items, dups
+	}
+	active, inactive := s.liveTargetCopies()
+	out := make([]map[string]any, 0, len(items))
+	dups := 0
+	for _, item := range items {
+		copied := make(map[string]any, len(item))
+		for k, v := range item {
+			copied[k] = v
+		}
+		target, _ := copied["target"].(string)
+		activeNodes := active[target]
+		inactiveNodes := inactive[target]
+		if len(activeNodes) > 0 {
+			copied["active_copies"] = activeNodes
+		}
+		if len(inactiveNodes) > 0 {
+			copied["inactive_copies"] = inactiveNodes
+		}
+		dup, _ := copied["duplicate"].(bool)
+		if len(activeNodes) > 1 {
+			dup = true
+			copied["duplicate"] = true
+		}
+		if dup {
+			dups++
+		}
+		out = append(out, copied)
+	}
+	return out, dups
+}
+
+func (s *Server) enrichStatusWithLiveCopies(status map[string]any) map[string]any {
+	if s.live == nil {
+		return status
+	}
+	out := make(map[string]any, len(status))
+	for k, v := range status {
+		out[k] = v
+	}
+	if details, ok := status["target_details"].([]map[string]any); ok {
+		enriched, dups := s.enrichTargetsWithLiveCopies(details)
+		out["target_details"] = enriched
+		out["duplicates"] = dups
+	}
+	return out
 }
 func utcPointer(value *time.Time) *time.Time {
 	if value == nil {
