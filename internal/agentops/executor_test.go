@@ -433,6 +433,69 @@ func TestRelabelReportsConfirmedSnapshotOnPostRemoveFailure(t *testing.T) {
 	}
 }
 
+func TestExecuteRelabelPreflightAndRelabelRefuseSwarmBackupVolume(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "sb_cache", "_data")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docker := &fakeRelabelDocker{
+		root: root,
+		volumes: map[string]dockeragent.Volume{
+			"sb_cache": {
+				Name:       "sb_cache",
+				Driver:     "local",
+				Mountpoint: cacheDir,
+				Labels:     map[string]string{"com.docker.stack.namespace": "backup"},
+			},
+		},
+		containers: []dockeragent.Container{
+			{
+				ID:     "agent-1",
+				State:  "running",
+				Labels: map[string]string{"swarm-backup.component": "agent"},
+				Mounts: []dockeragent.Mount{{Type: "volume", Name: "sb_cache"}},
+			},
+		},
+	}
+	exec := &Executor{
+		Docker:           docker,
+		DefaultRetention: config.Retention{Daily: 7, Weekly: 4},
+		NodeName:         "worker-1",
+		SelfContainerID:  "agent-1",
+		SourceRoot:       root,
+		TargetRoot:       root,
+	}
+
+	pf := exec.ExecuteOperation(context.Background(), &pb.DispatchOperation{
+		OperationId: "op-pf-sb-cache",
+		Spec: &pb.DispatchOperation_RelabelPreflight{
+			RelabelPreflight: &pb.RelabelPreflightSpec{
+				VolumeName: "sb_cache",
+				SetLabels:  map[string]string{"backup.enable": "true"},
+			},
+		},
+	}, nil)
+	if pf.GetRelabelPreflight().GetEligible() {
+		t.Fatalf("expected sb_cache to be ineligible for relabel preflight, got %+v", pf.GetRelabelPreflight())
+	}
+
+	rel := exec.ExecuteOperation(context.Background(), &pb.DispatchOperation{
+		OperationId: "op-relabel-sb-cache",
+		Spec: &pb.DispatchOperation_Relabel{
+			Relabel: &pb.RelabelSpec{
+				VolumeName: "sb_cache",
+				SetLabels:  map[string]string{"backup.enable": "true"},
+				Quiesce:    false,
+				Force:      true,
+			},
+		},
+	}, nil)
+	if rel.GetStatus() != pb.OperationStatus_OPERATION_STATUS_FAILED && rel.GetStatus() != pb.OperationStatus_OPERATION_STATUS_REFUSED {
+		t.Fatalf("expected relabel of sb_cache to fail/refuse, got %+v", rel)
+	}
+}
+
 func TestRestoreCreatesMissingVolumeAndRefusesNonEmptyWithoutOverwrite(t *testing.T) {
 	root := t.TempDir()
 	existingDir := filepath.Join(root, "existing", "_data")

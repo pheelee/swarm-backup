@@ -154,6 +154,68 @@ func TestListInventoryClassifiesAllEligibleLocalVolumes(t *testing.T) {
 	}
 }
 
+func TestListInventoryExcludesSwarmBackupInternalVolumes(t *testing.T) {
+	docker := &inventoryFakeDocker{
+		info: dockeragent.Info{ID: "node-1", Name: "worker-1"},
+		volumes: []dockeragent.Volume{
+			{
+				Name:      "sb_cache",
+				Driver:    "local",
+				CreatedAt: "2026-12-20T01:00:00Z",
+				Labels:    map[string]string{"com.docker.stack.namespace": "backup"},
+			},
+			{
+				Name:      "sb_check_status",
+				Driver:    "local",
+				CreatedAt: "2026-12-20T01:00:00Z",
+				Labels:    map[string]string{"com.docker.stack.namespace": "backup"},
+			},
+			{
+				Name:      "app_data",
+				Driver:    "local",
+				CreatedAt: "2026-12-20T02:00:00Z",
+			},
+		},
+		containers: map[string][]dockeragent.Container{
+			"sb_cache": {
+				{
+					ID:     "agent-1",
+					State:  "running",
+					Labels: map[string]string{"swarm-backup.component": "agent"},
+					Mounts: []dockeragent.Mount{{Type: "volume", Name: "sb_cache"}},
+				},
+			},
+			"sb_check_status": {
+				{
+					ID:     "manager-1",
+					State:  "running",
+					Labels: map[string]string{"swarm-backup.component": "manager"},
+					Mounts: []dockeragent.Mount{{Type: "volume", Name: "sb_check_status"}},
+				},
+			},
+			"app_data": {
+				{
+					ID:     "app-1",
+					State:  "running",
+					Mounts: []dockeragent.Mount{{Type: "volume", Name: "app_data"}},
+				},
+			},
+		},
+	}
+
+	discoverer, err := NewDiscoverer(docker, noopInventoryAlerts{}, config.Retention{Daily: 7, Weekly: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, err := discoverer.ListInventory(context.Background(), "agent-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.GetVolumes()) != 1 || inv.GetVolumes()[0].GetName() != "app_data" {
+		t.Fatalf("expected only app_data in inventory (sb_cache and sb_check_status excluded), got %+v", inv.GetVolumes())
+	}
+}
+
 func TestDiscoverAndInventoryIgnoreAnonymousVolumes(t *testing.T) {
 	anonHex := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 	docker := &fakeAgentDocker{
