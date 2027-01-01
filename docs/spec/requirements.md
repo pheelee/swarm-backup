@@ -60,7 +60,7 @@ Conventions:
 
 - **R6.1** The manager's prune component shall apply retention per target. Each target's daily/weekly values come from the `retention` tag of its newest `kind=backup` snapshot, keeping at least the most recent snapshot (`--keep-last 1`). [U, I]
 - **R6.2** Retention shall group snapshots by target so targets never affect each other's history. [U, I]
-- **R6.3** Safety-copy snapshots (R8.7) shall be kept for a configurable period (default `30d`), separate from normal retention. [U]
+- **R6.3** Safety-copy snapshots (R8.7) shall be kept for a configurable period (`SB_SAFETY_KEEP`, default `30d`), separate from normal retention. `SB_SAFETY_KEEP` shall be a positive whole number of hours or days (such as `12h` or `30d`) and shall be formatted with restic-compatible `--keep-within` units (`<N>d` or `<N>h`, never Go duration strings containing `m` or `s`). [U]
 - **R6.4** Only the manager's prune component shall run `forget --prune` / `prune`. Agents shall never run `prune`. [U: code path; M]
 - **R6.5** The manager shall run `restic check --read-data-subset=<n>/<N>` on schedule, rotating `n` continuously across UTC days so all data is verified once every `N` runs (default `N = 30`, daily), and shall persist the latest attempt's result, timestamp, and subset index so it survives manager restarts. [U, I]
 - **R6.6** While prune holds the exclusive repository lock, agents shall wait for the lock (bounded by `SB_LOCK_WAIT`, default `30m`) instead of failing immediately. [I]

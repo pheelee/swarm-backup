@@ -480,5 +480,9 @@ func resticDuration(duration time.Duration) string {
 	if duration%(24*time.Hour) == 0 {
 		return strconv.FormatInt(int64(duration/(24*time.Hour)), 10) + "d"
 	}
-	return duration.String()
+	hours := int64((duration + time.Hour - 1) / time.Hour)
+	if hours < 1 {
+		hours = 1
+	}
+	return strconv.FormatInt(hours, 10) + "h"
 }

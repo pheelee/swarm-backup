@@ -122,7 +122,7 @@ Both services mount the external `sb_runtime_env` Docker config at `/run/configs
 | `SB_DEFAULT_RETENTION` | Default `<daily>/<weekly>` retention; default `7/4` |
 | `SB_STALE_AFTER` | Age after which a target is flagged stale; default `36h` |
 | `SB_PRUNE_SCHEDULE` | Manager prune/check cron schedule; default `0 5 * * *` |
-| `SB_SAFETY_KEEP` | Safety-copy retention window; default `30d` |
+| `SB_SAFETY_KEEP` | Safety-copy retention window in positive whole hours or days (e.g. `12h`, `30d`); default `30d` |
 | `SB_CHECK_READ_DATA_SUBSETS` | Number of rotating subsets `N`; default `30` |
 
 **gRPC, Manager, and Web UI**

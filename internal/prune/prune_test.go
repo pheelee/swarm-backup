@@ -344,6 +344,26 @@ func TestPreviewUsesNonMutatingRetentionCommands(t *testing.T) {
 	}
 }
 
+func TestResticDurationFormatsResticCompatibleUnits(t *testing.T) {
+	tests := []struct {
+		in   time.Duration
+		want string
+	}{
+		{in: 30 * 24 * time.Hour, want: "30d"},
+		{in: 24 * time.Hour, want: "1d"},
+		{in: 12 * time.Hour, want: "12h"},
+		{in: 36 * time.Hour, want: "36h"},
+		{in: time.Hour, want: "1h"},
+		{in: 30 * time.Minute, want: "1h"},
+		{in: time.Second, want: "1h"},
+	}
+	for _, tt := range tests {
+		if got := resticDuration(tt.in); got != tt.want {
+			t.Errorf("resticDuration(%v) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestParseSnapshotsRejectsMalformedTagsAndDuplicateIDs(t *testing.T) {
 	bad := json.RawMessage(`{"id":"one","time":"2026-12-11T00:00:00Z","tags":["sb"]}`)
 	if _, err := ParseSnapshots([]json.RawMessage{bad}); err == nil {
