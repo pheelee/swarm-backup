@@ -333,6 +333,10 @@ func (e *ControlActionExecutor) preflightRestore(ctx context.Context, req Action
 	}
 	if len(local.GetConsumers()) > 0 && !req.Settings.Force && !req.Settings.Quiesce {
 		refusals = append(refusals, fmt.Sprintf("destination volume is mounted by %d local container(s)", len(local.GetConsumers())))
+	} else if req.Settings.Quiesce && !req.Settings.Force {
+		if standalone := countStandaloneConsumers(local.GetConsumers(), true); standalone > 0 {
+			refusals = append(refusals, fmt.Sprintf("destination volume is mounted by %d running standalone non-Swarm container(s) that cannot be quiesced", standalone))
+		}
 	}
 
 	out := map[string]any{
@@ -482,6 +486,10 @@ func (e *ControlActionExecutor) preflightRelabel(ctx context.Context, req Action
 	}
 	if len(local.GetConsumers()) > 0 && !req.Settings.Force && !req.Settings.Quiesce {
 		refusals = append(refusals, fmt.Sprintf("volume is mounted by %d local container(s) (enable quiesce or stop consuming services)", len(local.GetConsumers())))
+	} else if req.Settings.Quiesce && !req.Settings.Force {
+		if standalone := countStandaloneConsumers(local.GetConsumers(), false); standalone > 0 {
+			refusals = append(refusals, fmt.Sprintf("volume is mounted by %d standalone non-Swarm container(s) that cannot be quiesced", standalone))
+		}
 	}
 	out := map[string]any{
 		"action":           "relabel",
@@ -513,6 +521,19 @@ func (e *ControlActionExecutor) preflightRelabel(ctx context.Context, req Action
 		return out, errors.New(strings.Join(refusals, "; "))
 	}
 	return out, nil
+}
+
+func countStandaloneConsumers(consumers []*pb.LocalConsumer, runningOnly bool) int {
+	count := 0
+	for _, c := range consumers {
+		if runningOnly && !c.GetRunning() {
+			continue
+		}
+		if strings.TrimSpace(c.GetServiceId()) == "" {
+			count++
+		}
+	}
+	return count
 }
 
 func (e *ControlActionExecutor) executeRelabel(ctx context.Context, req ActionRequest) (string, any, error) {

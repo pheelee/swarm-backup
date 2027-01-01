@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,10 @@ import (
 	pb "github.com/pheelee/swarm-backup/internal/gen/swarmbackup/v1"
 	"github.com/pheelee/swarm-backup/internal/grpcserver"
 	"github.com/pheelee/swarm-backup/internal/manager"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -194,6 +200,103 @@ func TestLogoutFetchReturnsNoContent(t *testing.T) {
 	}
 	if _, ok := srv.session(req); ok {
 		t.Fatal("expected session to be deleted after logout")
+	}
+}
+
+func TestPreflightRelabelRefusesStandaloneConsumersWithQuiesce(t *testing.T) {
+	controlSrv := grpcserver.NewServer(nil, grpcserver.Options{})
+	grpcSrv, err := grpcserver.NewGRPCServer("test-token", controlSrv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis := bufconn.Listen(1024 * 1024)
+	go func() { _ = grpcSrv.Serve(lis) }()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	streamCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer test-token"))
+	stream, err := pb.NewControlServiceClient(conn).Connect(streamCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&pb.ConnectRequest{
+		Payload: &pb.ConnectRequest_Register{
+			Register: &pb.RegisterRequest{NodeId: "node-1", Hostname: "worker-1", Arch: "amd64"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Wait for RegisterAck
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Respond to RelabelPreflight with a standalone (non-Swarm: empty ServiceId) consumer.
+	go func() {
+		for {
+			msg, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			op := msg.GetDispatchOperation()
+			if op == nil {
+				continue
+			}
+			_ = stream.Send(&pb.ConnectRequest{
+				Payload: &pb.ConnectRequest_OperationResult{
+					OperationResult: &pb.OperationResult{
+						OperationId: op.GetOperationId(),
+						Status:      pb.OperationStatus_OPERATION_STATUS_COMPLETED,
+						Detail: &pb.OperationResult_RelabelPreflight{
+							RelabelPreflight: &pb.RelabelPreflightResult{
+								VolumeName:      "standalone_vol",
+								Exists:          true,
+								Eligible:        true,
+								ResultingLabels: map[string]string{"backup.enable": "true"},
+								Consumers: []*pb.LocalConsumer{
+									{
+										ContainerId:   "ctr-1",
+										ContainerName: "/standalone-app",
+										State:         "running",
+										Running:       true,
+										ServiceId:     "",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		}
+	}()
+
+	exec := &ControlActionExecutor{GRPC: controlSrv}
+	_, err = exec.Preflight(ctx, "relabel", ActionRequest{
+		Node:   "worker-1",
+		Target: "volume:standalone_vol",
+		Settings: ActionSettings{
+			Set:     map[string]string{"backup.enable": "true"},
+			Quiesce: true,
+		},
+	})
+	if err == nil {
+		t.Fatal("expected relabel preflight with quiesce=true to refuse standalone non-Swarm container consumer")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "standalone") {
+		t.Fatalf("expected error mentioning standalone container, got: %v", err)
 	}
 }
 
